@@ -56,7 +56,7 @@ from msal.managed_identity import (
     _ServiceFabricHTTPAdapter,
     _create_owned_service_fabric_http_client,
 )
-from msal.token_cache import is_subdict_of
+from msal.token_cache import is_subdict_of, SerializableTokenCache
 
 EXPECTED_SKU = "MSAL.Python"  # Hardcoded constant, not imported from product
 
@@ -195,6 +195,121 @@ class ClientTestCase(unittest.TestCase):
         result = app.acquire_token_for_client(
             resource=resource, claims_challenge=claims_challenge or "placeholder")
         self.assertEqual("identity_provider", result["token_source"], "Should miss cache")
+
+
+class RemoveTokensForClientTestCase(unittest.TestCase):
+    def setUp(self):
+        self.token_response = {"access_token": "cached-AT", "expires_in": 3600}
+        token_request = patch(
+            "msal.managed_identity._obtain_token",
+            side_effect=lambda *args, **kwargs: self.token_response.copy())
+        self.obtain_token = token_request.start()
+        self.addCleanup(token_request.stop)
+
+    def _build_app(self, identity, cache=None):
+        return ManagedIdentityClient(
+            identity, http_client=Mock(spec=DummyHttpClient), token_cache=cache)
+
+    def test_remove_tokens_for_client_forces_reacquisition_for_all_resources(self):
+        identities = [
+            SystemAssignedManagedIdentity(),
+            {"ManagedIdentityIdType": "SystemAssigned"},
+            UserAssignedManagedIdentity(client_id="client-id"),
+            UserAssignedManagedIdentity(object_id="object-id"),
+            UserAssignedManagedIdentity(resource_id="resource-id"),
+        ]
+        for identity in identities:
+            with self.subTest(identity=identity):
+                app = self._build_app(identity)
+                self.token_response["access_token"] = "cached-AT"
+                for resource in ("resource-a", "resource-b"):
+                    app.acquire_token_for_client(resource=resource)
+                    self.assertEqual("cache", app.acquire_token_for_client(
+                        resource=resource)["token_source"])
+                self.obtain_token.reset_mock()
+
+                self.assertIsNone(app.remove_tokens_for_client())
+                self.assertIsNone(app.remove_tokens_for_client())
+                self.obtain_token.assert_not_called()
+                self.token_response["access_token"] = "replacement-AT"
+
+                for resource in ("resource-a", "resource-b"):
+                    result = app.acquire_token_for_client(resource=resource)
+                    self.assertEqual("identity_provider", result["token_source"])
+                    self.assertEqual("replacement-AT", result["access_token"])
+                    self.assertEqual("cache", app.acquire_token_for_client(
+                        resource=resource)["token_source"])
+                self.assertEqual(2, self.obtain_token.call_count)
+
+    def test_remove_tokens_for_client_preserves_other_identities_after_serialization(self):
+        cache = SerializableTokenCache()
+        identities = [
+            UserAssignedManagedIdentity(client_id="client-id"),
+            UserAssignedManagedIdentity(client_id="other-client-id"),
+            SystemAssignedManagedIdentity(),
+        ]
+        apps = [self._build_app(identity, cache) for identity in identities]
+        for app in apps:
+            for resource in ("resource-a", "resource-b"):
+                app.acquire_token_for_client(resource=resource)
+        cache.serialize()
+        self.assertFalse(cache.has_state_changed)
+        self.obtain_token.reset_mock()
+
+        apps[0].remove_tokens_for_client()
+        self.assertTrue(cache.has_state_changed)
+        self.obtain_token.assert_not_called()
+        restored_cache = SerializableTokenCache()
+        restored_cache.deserialize(cache.serialize())
+
+        for identity in identities[1:]:
+            app = self._build_app(identity, restored_cache)
+            for resource in ("resource-a", "resource-b"):
+                self.assertEqual("cache", app.acquire_token_for_client(
+                    resource=resource)["token_source"])
+        self.obtain_token.assert_not_called()
+        app = self._build_app(identities[0], restored_cache)
+        for resource in ("resource-a", "resource-b"):
+            self.assertEqual("identity_provider", app.acquire_token_for_client(
+                resource=resource)["token_source"])
+        self.assertEqual(2, self.obtain_token.call_count)
+
+    def test_remove_tokens_for_client_preserves_unrelated_cache_entries(self):
+        cache = SerializableTokenCache()
+        app = self._build_app(
+            UserAssignedManagedIdentity(client_id="client-id"), cache)
+        app.acquire_token_for_client(resource="resource")
+        for environment, realm, claims, token in [
+            ("other.example", "managed_identity", {}, "other-environment-AT"),
+            ("localhost", "other-tenant", {}, "other-tenant-AT"),
+            ("localhost", "managed_identity", {"sub": "user"}, "user-AT"),
+        ]:
+            cache.add({
+                "client_id": "client-id", "scope": ["resource"],
+                "token_endpoint": "https://{}/{}".format(environment, realm),
+                "response": {
+                    "access_token": token, "refresh_token": "RT",
+                    "expires_in": 3600, "id_token_claims": claims,
+                },
+            })
+        expected = json.loads(cache.serialize())
+        expected["AccessToken"] = {
+            key: entry for key, entry in expected["AccessToken"].items()
+            if entry["secret"] != "cached-AT"}
+
+        app.remove_tokens_for_client()
+
+        self.assertEqual(expected, json.loads(cache.serialize()))
+
+    def test_remove_tokens_for_client_is_noop_when_cache_is_empty(self):
+        cache = SerializableTokenCache()
+        app = self._build_app(SystemAssignedManagedIdentity(), cache)
+
+        self.assertIsNone(app.remove_tokens_for_client())
+        self.assertIsNone(app.remove_tokens_for_client())
+
+        self.assertFalse(cache.has_state_changed)
+        self.obtain_token.assert_not_called()
 
 
 class VmTestCase(ClientTestCase):
