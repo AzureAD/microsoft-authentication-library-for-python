@@ -4,6 +4,11 @@ We have adopted the semantic versioning flow that is industry standard for OSS p
 
 ## Unreleased behavior changes
 
+Certificate credentials can sign ML-DSA-44, ML-DSA-65 and ML-DSA-87 client
+assertions using a compatible native cryptography/OpenSSL provider. The
+existing RSA/ECDSA baseline and credential shapes are unchanged. See
+[ML-DSA certificate credentials](docs/mldsa.rst) for PEM and PFX restrictions.
+
 For explicit `oidc_authority`, custom authorities no longer accept regional
 prefixes on Microsoft issuer hosts or on their own host. Exact built-in
 Microsoft authority hosts (case-insensitive) still accept any single nonempty

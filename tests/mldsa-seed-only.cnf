@@ -1,0 +1,9 @@
+# Test process only. cryptography's tuple PFX loader reserializes the key.
+openssl_conf = openssl_init
+[openssl_init]
+providers = providers
+[providers]
+default = default_sect
+[default_sect]
+activate = 1
+ml-dsa.output_formats = seed-only
