@@ -1,6 +1,8 @@
 import unittest
 from unittest.mock import Mock, patch
 from msal.application import ConfidentialClientApplication
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives import serialization
 
 
 @patch('msal.application.Authority')
@@ -11,10 +13,10 @@ class TestClientCredentialWithOptionalThumbprint(unittest.TestCase):
 
     # Sample test certificate and private key (PEM format)
     # These are minimal valid PEM structures for testing
-    test_private_key = """-----BEGIN PRIVATE KEY-----
-MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj
-MzEfYyjiWA4R4/M2bS1+fWIcPm15j7uo6xKvRr4PNx5bKMDFqMdW6/xfqFWX0nZK
------END PRIVATE KEY-----"""
+    test_private_key = rsa.generate_private_key(
+        public_exponent=65537, key_size=2048).private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption()).decode()
 
     test_certificate = """-----BEGIN CERTIFICATE-----
 MIIC5jCCAc6gAwIBAgIJALdYQVsVsNZHMA0GCSqGSIb3DQEBCwUAMBYxFDASBgNV
