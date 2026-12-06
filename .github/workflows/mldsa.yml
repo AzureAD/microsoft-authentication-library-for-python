@@ -1,0 +1,112 @@
+name: Native ML-DSA assertions
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    env:
+      MSAL_REQUIRE_MLDSA: '1'
+      OPENSSL_CONF: ${{ github.workspace }}/tests/mldsa-seed-only.cnf
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - name: Build once and install the wheel in a fresh environment
+        run: |
+          python -m pip install build
+          python -m build --wheel --outdir "$RUNNER_TEMP/dist"
+          python -m venv "$RUNNER_TEMP/consumer-env"
+          "$RUNNER_TEMP/consumer-env/bin/python" -m pip install "$RUNNER_TEMP"/dist/*.whl cryptography==50.0.2 'pytest>=9,<10'
+          echo "MSAL_MLDSA_TEST_JDK=${JAVA_HOME_25_X64:?JDK 25 required}" >> "$GITHUB_ENV"
+          echo "MSAL_SOURCE_ROOT=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/consumer/tests"
+          cp tests/{__init__.py,http_client.py,mldsa_verifier.py,VerifyMlDsaSignature.java,test_ec_certificate.py,test_mldsa_certificate.py,mldsa_wheel_consumer.py} "$RUNNER_TEMP/consumer/tests/"
+      - name: Functional tests (PEM, loaded keys, PFX and KeyUsage)
+        run: |
+          cd "$RUNNER_TEMP/consumer"
+          set -o pipefail
+          "$RUNNER_TEMP/consumer-env/bin/python" -m pytest -q --tb=no --disable-warnings \
+            tests/test_mldsa_certificate.py --junitxml="$RUNNER_TEMP/functional.xml" | tee "$RUNNER_TEMP/functional.txt"
+      - name: Independent public-flow consumer against installed wheel
+        run: |
+          cd "$RUNNER_TEMP/consumer"
+          "$RUNNER_TEMP/consumer-env/bin/python" -m pytest -q --tb=no --disable-warnings \
+            tests/mldsa_wheel_consumer.py --junitxml="$RUNNER_TEMP/consumer.xml"
+      - name: Require executed tests and summarize the exact revision and wheel
+        run: |
+          echo "Tested checkout: \`$(git rev-parse HEAD)\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Wheel SHA-256: \`$(sha256sum "$RUNNER_TEMP"/dist/*.whl | cut -d' ' -f1)\`" >> "$GITHUB_STEP_SUMMARY"
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import os, pathlib, re, xml.etree.ElementTree as ET
+          for name, minimum in (("functional", 5), ("consumer", 51)):
+              cases = ET.parse(pathlib.Path(os.environ["RUNNER_TEMP"], name + ".xml")).findall(".//testcase")
+              assert len(cases) >= minimum and all(c.find("skipped") is None for c in cases), name
+              print(f"- {name}: {len(cases)} executed, zero skipped")
+          text = pathlib.Path(os.environ["RUNNER_TEMP"], "functional.txt").read_text()
+          print("- Functional parameterized subtests:", re.search(r"(\d+) subtests passed", text)[1])
+          PY
+      - name: Publish only the tested wheel
+        id: wheel
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: msal-wheel-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/dist/*.whl
+          if-no-files-found: error
+          retention-days: 7
+      - name: Record downloadable artifact and archive digest
+        run: |
+          echo "[Wheel artifact](${{ steps.wheel.outputs.artifact-url }}) · archive SHA-256: \`${{ steps.wheel.outputs.artifact-digest }}\`" >> "$GITHUB_STEP_SUMMARY"
+
+  floor:
+    runs-on: ubuntu-22.04
+    strategy:
+      matrix:
+        cryptography: ['2.5', '3.0']
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.9'
+      - name: Require the declared floor and the legacy backend-argument regression
+        env:
+          CRYPTO: ${{ matrix.cryptography }}
+          MSAL_TEST_OPENSSL: /usr/bin/openssl
+        run: |
+          python -m pip install --only-binary cryptography . "cryptography==$CRYPTO" PyJWT==1.7.1 pytest
+          python -c "import os, jwt, cryptography; assert jwt.__version__=='1.7.1' and cryptography.__version__==os.environ['CRYPTO']"
+          python -m pytest -q --tb=no tests/test_ec_certificate.py tests/test_assertion.py tests/test_optional_thumbprint.py --junitxml="$RUNNER_TEMP/floor.xml"
+          python -c "import xml.etree.ElementTree as E,sys; c=E.parse(sys.argv[1]).findall('.//testcase'); assert c and all(x.find('skipped') is None for x in c); print(f'{len(c)} floor regressions, zero skipped')" "$RUNNER_TEMP/floor.xml" >> "$GITHUB_STEP_SUMMARY"
+
+  ordinary-unit:
+    # Mirror the ordinary IDDP unit selector, without lab resources or secrets.
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.9', '3.10', '3.11', '3.12', '3.13', '3.14']
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install -r requirements.txt pytest pytest-timeout
+      - name: Run non-live repository unit tests
+        run: |
+          python -m pytest -q --tb=no --disable-warnings --benchmark-skip --timeout=120 \
+            --ignore=tests/test_e2e.py --ignore=tests/test_e2e_manual.py \
+            --ignore=tests/test_fmi_e2e.py --ignore=tests/test_mi_e2e.py \
+            --ignore=tests/test_agentic_e2e.py --ignore=tests/test_ec_certificate_live.py \
+            --ignore=tests/test_mldsa_certificate.py \
+            --deselect tests/test_cryptography.py::CryptographyTestCase::test_ceiling_should_be_latest_cryptography_version_plus_three \
+            --deselect tests/test_cryptography.py::CryptographyTestCase::test_should_be_run_with_latest_version_of_cryptography

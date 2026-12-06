@@ -3,6 +3,9 @@ import datetime
 import hashlib
 import json
 import os
+from pathlib import Path
+import subprocess
+import tempfile
 import time
 import unittest
 import uuid
@@ -41,23 +44,26 @@ def rsa_key():
     return rsa.generate_private_key(65537, 2048, default_backend())
 
 
-def certificate(key, issuer_key=None, signing=True, content_commitment=False):
+def certificate(key, issuer_key=None, signing=True, content_commitment=False,
+                issuer_hash=hashes.SHA256(), usage=True):
     issuer_key = issuer_key or key
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "leaf")])
-    return (x509.CertificateBuilder()
+    builder = (x509.CertificateBuilder()
             .subject_name(name).issuer_name(name).public_key(key.public_key())
             .serial_number(x509.random_serial_number())
             .not_valid_before(datetime.datetime.now(datetime.timezone.utc)
                               - datetime.timedelta(days=1))
             .not_valid_after(datetime.datetime.now(datetime.timezone.utc)
-                             + datetime.timedelta(days=1))
-            .add_extension(x509.KeyUsage(
-                digital_signature=signing, content_commitment=content_commitment,
-                key_encipherment=False, data_encipherment=False,
-                key_agreement=not (signing or content_commitment),
-                key_cert_sign=False, crl_sign=False, encipher_only=False,
-                decipher_only=False), critical=True)
-            .sign(issuer_key, hashes.SHA256(), default_backend()))
+                             + datetime.timedelta(days=1)))
+    if usage is True:
+        usage = x509.KeyUsage(
+            digital_signature=signing, content_commitment=content_commitment,
+            key_encipherment=False, data_encipherment=False,
+            key_agreement=not (signing or content_commitment),
+            key_cert_sign=False, crl_sign=False, encipher_only=False, decipher_only=False)
+    if usage is not None:
+        builder = builder.add_extension(usage, critical=True)
+    return builder.sign(issuer_key, issuer_hash, default_backend())
 
 
 def pem_key(key, password=None):
@@ -74,7 +80,23 @@ def pem_cert(cert):
 @contextmanager
 def pfx_file(key, cert, password=None):
     if not hasattr(pkcs12, "serialize_key_and_certificates"):
-        raise unittest.SkipTest("Generating PFX fixtures requires cryptography 3.0+")
+        # 2.5 can load PFX but cannot generate the fixture. The floor job
+        # supplies a test-only OpenSSL executable, never a production signer.
+        openssl = os.environ.get("MSAL_TEST_OPENSSL")
+        if not openssl:
+            raise unittest.SkipTest("Generating PFX fixtures requires cryptography 3.0+ or MSAL_TEST_OPENSSL")
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(__file__)) as directory:
+            leaf, private, pfx = [Path(directory, name) for name in ("leaf.pem", "key.pem", "test.pfx")]
+            private.write_text(pem_key(key), encoding="ascii")
+            leaf.write_text(pem_cert(cert), encoding="ascii")
+            subprocess.run([openssl, "pkcs12", "-export", "-inkey", str(private),
+                            "-in", str(leaf), "-out", str(pfx), "-keypbe", "PBE-SHA1-3DES",
+                            "-certpbe", "PBE-SHA1-3DES", "-macalg", "sha1",
+                            "-passout", "env:MSAL_TEST_PFX_PASS"],
+                           env=dict(os.environ, MSAL_TEST_PFX_PASS=(password or b"").decode()),
+                           check=True, capture_output=True)
+            yield str(pfx)
+        return
     path = os.path.join(os.path.dirname(__file__), ".test-{}.pfx".format(uuid.uuid4().hex))
     try:
         with open(path, "wb") as stream:
