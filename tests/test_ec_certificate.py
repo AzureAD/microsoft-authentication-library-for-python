@@ -27,7 +27,8 @@ DISCOVERY = {
 }
 
 
-def certificate(key, issuer_key=None, signing=True, content_commitment=False):
+def certificate(key, issuer_key=None, signing=True, content_commitment=False,
+                issuer_hash=hashes.SHA256()):
     issuer_key = issuer_key or key
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "leaf")])
     return (x509.CertificateBuilder()
@@ -43,7 +44,7 @@ def certificate(key, issuer_key=None, signing=True, content_commitment=False):
                 key_agreement=not (signing or content_commitment),
                 key_cert_sign=False, crl_sign=False, encipher_only=False,
                 decipher_only=False), critical=True)
-            .sign(issuer_key, hashes.SHA256()))
+            .sign(issuer_key, issuer_hash))
 
 
 def pem_key(key, password=None):
@@ -201,7 +202,8 @@ class EcCertificateTests(unittest.TestCase):
         with open(os.path.join(
                 os.path.dirname(__file__), "ec-explicit-parameters.pem"), "rb") as stream:
             cert = x509.load_pem_x509_certificate(stream.read())
-        self.assertEqual("secp256r1", cert.public_key().curve.name)
+        # Some supported backends already reject explicit parameters in
+        # cert.public_key(); others normalize this fixture to secp256r1.
         with self.assertRaisesRegex(ValueError, "supported named curve"):
             ConfidentialClientApplication(
                 "client-id", client_credential={
