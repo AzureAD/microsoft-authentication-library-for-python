@@ -101,6 +101,12 @@ There will be some variations for different flows. They are demonstrated in
 
 Refer the [Wiki](https://github.com/AzureAD/microsoft-authentication-library-for-python/wiki) pages for more details on the MSAL Python functionality and usage.
 
+### Tokens for protecting web APIs
+
+MSAL acquires tokens; it does not validate incoming bearer tokens for a web API. If your Django, Flask, or other Python API receives an access token from a client, validate the token before trusting its claims. At minimum, verify the signature, issuer, audience, and expiration using the signing keys published by Microsoft identity platform. A JWT library such as [PyJWT](https://pypi.org/project/PyJWT/) can perform the cryptographic validation, but decoding a token without verifying it is not authentication.
+
+See the Microsoft identity platform [access token guidance](https://learn.microsoft.com/en-us/entra/identity-platform/access-tokens) for the validation requirements and the claims to check. After validating the incoming token, use MSAL separately to acquire a token for a downstream API such as Microsoft Graph when the inbound token is not itself valid for that API.
+
 ## Migrating from ADAL
 
 If your application is using ADAL Python, we recommend you to update to use MSAL Python. No new feature work will be done in ADAL Python.
