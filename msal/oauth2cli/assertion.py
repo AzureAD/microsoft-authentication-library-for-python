@@ -15,8 +15,9 @@ def _str2bytes(raw):
     except:  # Otherwise we treat it as bytes and return it as-is
         return raw
 
-def _encode_thumbprint(thumbprint):
-    return base64.urlsafe_b64encode(binascii.a2b_hex(thumbprint)).decode()
+def _encode_thumbprint(thumbprint, unpadded=False):
+    encoded = base64.urlsafe_b64encode(binascii.a2b_hex(thumbprint)).decode()
+    return encoded.rstrip("=") if unpadded else encoded
 
 class AssertionCreator(object):
     def create_normal_assertion(
@@ -92,7 +93,8 @@ class JwtAssertionCreator(AssertionCreator):
         self.algorithm = algorithm
         self.headers = headers or {}
         if sha256_thumbprint:  # https://datatracker.ietf.org/doc/html/rfc7515#section-4.1.8
-            self.headers["x5t#S256"] = _encode_thumbprint(sha256_thumbprint)
+            self.headers["x5t#S256"] = _encode_thumbprint(
+                sha256_thumbprint, unpadded=algorithm.startswith("ES"))
         if sha1_thumbprint:  # https://tools.ietf.org/html/rfc7515#section-4.1.7
             self.headers["x5t"] = _encode_thumbprint(sha1_thumbprint)
 
