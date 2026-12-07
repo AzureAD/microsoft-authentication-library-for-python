@@ -70,6 +70,16 @@ It is not an aiohttp integration. Cancellation stops waiting, not the native
 transaction: worker slots, buffers, the exact binding and cleanup ownership
 remain held until native work exits. Sessions stay on one event loop.
 
+``msal.aio.ManagedIdentityClient`` accepts the same flags and returns the same
+``binding_certificate``, so its ``open_async_session()`` serves asyncio
+callers. Identical concurrent calls share one acquisition and one binding;
+``force_refresh`` and ``claims_challenge`` calls never share. A pending explicit
+acquisition holds the process-wide per-policy lock and one worker thread for
+its whole budget, so set ``max_concurrency`` or supply a dedicated ``executor``
+when issuing many distinct calls. An azure-core async pipeline can adapt
+``open_async_session()`` in its own ``AsyncHttpTransport``; MSAL does not depend
+on azure-core.
+
 ``client.get_managed_identity_capabilities(timeout=seconds)`` returns a dict
 with ``source``, ``error_reason``, ``max_supported_binding_strength`` and
 ``is_mtls_pop_supported_by_host``. The default total budget is 90 seconds;

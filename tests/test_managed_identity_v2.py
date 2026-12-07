@@ -601,6 +601,49 @@ class PublicProtectedFlowTests(unittest.TestCase):
 
         asyncio.run(scenario())
 
+    def test_async_wrapper_shares_one_pop_acquisition_and_its_binding_supports_async_requests(self):
+        import msal.aio
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        native = self.runtime.request.side_effect
+
+        def gated(**kwargs):
+            if kwargs["url"].endswith("/oauth2/v2.0/token"):
+                entered.set()
+                release.wait(5)
+            return native(**kwargs)
+
+        self.runtime.request.side_effect = gated
+        from msal._managed_identity_v2 import _V2Client
+        counting = patch.object(_V2Client, "acquire", autospec=True, side_effect=_V2Client.acquire)
+        v2_acquire = counting.start()
+        self.addCleanup(counting.stop)
+
+        async def scenario():
+            async with msal.aio.ManagedIdentityClient(
+                    SystemAssignedManagedIdentity(), http_client=self.http,
+                    token_cache=self.cache, client_capabilities=["CP1"]) as client:
+                calls = [asyncio.ensure_future(client.acquire_token_for_client(
+                    resource="https://vault.example", mtls_proof_of_possession=True))
+                    for _ in range(5)]
+                self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                release.set()
+                results = await asyncio.gather(*calls)
+                cached = await client.acquire_token_for_client(
+                    resource="https://vault.example", mtls_proof_of_possession=True)
+            binding = results[0]["binding_certificate"]
+            self.assertTrue(all(r["binding_certificate"] is binding for r in results))
+            self.assertEqual(("mtls_pop", "cache"), (cached["token_type"], cached["token_source"]))
+            self.assertIs(binding, cached["binding_certificate"])
+            async with binding.open_async_session() as session:
+                answer = await session.get("https://vault.example/secret", headers={
+                    "Authorization": "mtls_pop " + cached["access_token"]})
+            self.assertEqual({"value": "unit-resource"}, answer.json())
+
+        asyncio.run(scenario())
+        self.assertEqual(1, len(self.token_requests))
+        self.assertEqual(2, v2_acquire.call_count, "Five concurrent calls share one, then one cache hit")
+
     def test_restart_reattaches_persisted_leaf_before_returning_serialized_pop_token(self):
         from msal._managed_identity_v2 import _BINDINGS
         store = Mock()
