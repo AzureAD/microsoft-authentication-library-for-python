@@ -23,12 +23,14 @@ _TENANT_DISCOVERY = json.dumps({
 class _GatedHttpClient(object):
     """Fake IdP whose token responses wait until the test opens the gate."""
 
-    def __init__(self, *, fail_first=False):
+    def __init__(self, *, fail_first=False, fail_after_first=False, first_refresh_in=None):
         self.gate = threading.Event()
         self.started = threading.Event()
         self.token_requests = 0
         self.threads = set()
         self._fail_first = fail_first
+        self._fail_after_first = fail_after_first
+        self._first_refresh_in = first_refresh_in
         self._lock = threading.Lock()
 
     def _token(self):
@@ -39,12 +41,14 @@ class _GatedHttpClient(object):
         self.started.set()
         if not self.gate.wait(10):
             raise AssertionError("Test did not release the fake IdP")
-        if self._fail_first and count == 1:
+        if self._fail_first and count == 1 or self._fail_after_first and count > 1:
             return MinimalResponse(status_code=400, text=json.dumps({
-                "error": "invalid_request", "error_description": "first fails"}))
-        return MinimalResponse(status_code=200, text=json.dumps({
-            "access_token": "AT%d" % count, "expires_in": "3600",
-            "resource": "R", "token_type": "Bearer"}))
+                "error": "invalid_request", "error_description": "fails"}))
+        payload = {"access_token": "AT%d" % count, "expires_in": "3600",
+                   "resource": "R", "token_type": "Bearer"}
+        if count == 1 and self._first_refresh_in is not None:
+            payload["refresh_in"] = self._first_refresh_in
+        return MinimalResponse(status_code=200, text=json.dumps(payload))
 
     def get(self, url, params=None, headers=None, **kwargs):
         self.threads.add(threading.get_ident())
@@ -222,6 +226,42 @@ class ManagedIdentityAsyncTestCase(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 self._client(_GatedHttpClient(), max_concurrency=value)
 
+    def _aging_client(self, http):
+        client = self._client(http)
+        client._client._token_cache.add({
+            "client_id": None, "scope": ["R"],  # As cached for system-assigned identity
+            "token_endpoint": "https://localhost/managed_identity",
+            "response": {"access_token": "old", "expires_in": 3600,
+                         "token_type": "Bearer", "refresh_in": -1},
+        })
+        return client
+
+    async def _concurrent_refresh(self, client, http):
+        calls = [asyncio.ensure_future(client.acquire_token_for_client(resource="R"))
+                 for _ in range(10)]
+        await _until(http.started)
+        await asyncio.sleep(0.02)
+        http.gate.set()
+        return await asyncio.gather(*calls)
+
+    async def test_concurrent_callers_in_refresh_window_cause_one_refresh(self):
+        http = _GatedHttpClient()
+        async with self._aging_client(http) as client:
+            results = await self._concurrent_refresh(client, http)
+            self.assertEqual(1, http.token_requests)
+            self.assertEqual({("AT1", "identity_provider")},
+                             {(r["access_token"], r["token_source"]) for r in results})
+            self.assertEqual("cache", (await client.acquire_token_for_client(
+                resource="R"))["token_source"])
+
+    async def test_failed_refresh_returns_cached_token_to_every_caller(self):
+        http = _GatedHttpClient(fail_first=True)
+        async with self._aging_client(http) as client:
+            results = await self._concurrent_refresh(client, http)
+            self.assertEqual(1, http.token_requests)
+            self.assertEqual({("old", "cache")},
+                             {(r["access_token"], r["token_source"]) for r in results})
+
 
 @patch.dict(os.environ, {}, clear=True)
 class ManagedIdentityV2AsyncTestCase(unittest.IsolatedAsyncioTestCase):
@@ -369,6 +409,181 @@ class ConfidentialClientAsyncTestCase(unittest.IsolatedAsyncioTestCase):
                 await app.acquire_token_for_client(["s"])
             result = await app.acquire_token_for_client(["s"])
             self.assertEqual("AT1", result["access_token"])
+
+    async def _refresh_window(self, http):
+        app = self._app(http)
+        http.gate.set()
+        self.assertLess((await app.acquire_token_for_client(["s"]))["refresh_on"], time.time())
+        http.gate.clear()
+        http.started.clear()
+        calls = [asyncio.ensure_future(app.acquire_token_for_client(["s"])) for _ in range(10)]
+        await _until(http.started)
+        await asyncio.sleep(0.02)
+        http.gate.set()
+        results = await asyncio.gather(*calls)
+        await app.close()
+        return results
+
+    async def test_concurrent_callers_in_refresh_window_cause_one_refresh(self):
+        http = _GatedHttpClient(first_refresh_in=-1)
+        results = await self._refresh_window(http)
+        self.assertEqual(2, http.token_requests)
+        self.assertEqual({("AT2", "identity_provider")},
+                         {(r["access_token"], r["token_source"]) for r in results})
+
+    async def test_failed_refresh_returns_cached_token_to_every_caller(self):
+        http = _GatedHttpClient(first_refresh_in=-1, fail_after_first=True)
+        results = await self._refresh_window(http)
+        self.assertEqual(2, http.token_requests)
+        self.assertEqual({("AT1", "cache")},
+                         {(r["access_token"], r["token_source"]) for r in results})
+
+
+try:
+    import trio
+except ImportError:  # trio is optional
+    trio = None
+
+
+async def _trio_until(event):
+    while not event.is_set():
+        await trio.sleep(0.005)
+
+
+@unittest.skipUnless(trio, "trio is not installed")
+@patch.dict(os.environ, {}, clear=True)
+class TrioTestCase(unittest.TestCase):
+
+    def _client(self, http, **kwargs):
+        return msal.aio.ManagedIdentityClient(
+            msal.SystemAssignedManagedIdentity(), http_client=http, **kwargs)
+
+    def test_concurrent_calls_share_one_acquisition_off_the_trio_thread(self):
+        variable = contextvars.ContextVar("trace")
+        seen, results = [], []
+
+        class Http(_GatedHttpClient):
+            def get(self, *args, **kwargs):
+                seen.append(variable.get(None))
+                return super(Http, self).get(*args, **kwargs)
+
+        http = Http()
+
+        async def main():
+            variable.set("span-1")
+            async with self._client(http) as client:
+                async def call():
+                    results.append(await client.acquire_token_for_client(resource="R"))
+                async with trio.open_nursery() as nursery:
+                    for _ in range(10):
+                        nursery.start_soon(call)
+                    await _trio_until(http.started)
+                    await trio.sleep(0.02)
+                    self.assertNotIn(threading.get_ident(), http.threads)
+                    http.gate.set()
+                cached = await client.acquire_token_for_client(resource="R")
+                self.assertEqual("cache", cached["token_source"])
+
+        trio.run(main)
+        self.assertEqual(1, http.token_requests)
+        self.assertEqual({"AT1"}, {r["access_token"] for r in results})
+        self.assertEqual(["span-1"], seen)
+
+    def test_cancelled_trio_caller_does_not_cancel_shared_acquisition(self):
+        http = _GatedHttpClient()
+        resumed, patient, scopes = [], [], []
+
+        async def main():
+            async with self._client(http) as client:
+                async def wait_impatiently():
+                    with trio.CancelScope() as scope:
+                        scopes.append(scope)
+                        await client.acquire_token_for_client(resource="R")
+                        resumed.append(True)
+
+                async def wait_patiently():
+                    patient.append(await client.acquire_token_for_client(resource="R"))
+
+                async with trio.open_nursery() as nursery:
+                    nursery.start_soon(wait_impatiently)
+                    nursery.start_soon(wait_patiently)
+                    await _trio_until(http.started)
+                    await trio.sleep(0.02)  # Both callers are now waiting
+                    scopes[0].cancel()
+                    await trio.sleep(0.02)
+                    http.gate.set()
+
+        trio.run(main)
+        self.assertTrue(scopes[0].cancelled_caught)
+        self.assertEqual([], resumed)
+        self.assertEqual("AT1", patient[0]["access_token"])
+        self.assertEqual(1, http.token_requests)
+
+    def test_close_fails_queued_trio_calls(self):
+        http = _GatedHttpClient()
+
+        async def main():
+            client = self._client(http, max_concurrency=1)
+            outcomes = {}
+
+            async def call(name, resource):
+                try:
+                    outcomes[name] = (await client.acquire_token_for_client(
+                        resource=resource))["access_token"]
+                except RuntimeError as error:
+                    outcomes[name] = error
+
+            async with trio.open_nursery() as nursery:
+                nursery.start_soon(call, "running", "R")
+                await _trio_until(http.started)
+                nursery.start_soon(call, "queued", "R2")
+                await trio.sleep(0.02)
+                await client.close()
+                http.gate.set()
+            return outcomes
+
+        outcomes = trio.run(main)
+        self.assertEqual("AT1", outcomes["running"])
+        self.assertIsInstance(outcomes["queued"], RuntimeError)
+
+    def test_trio_and_asyncio_callers_share_one_acquisition(self):
+        http = _GatedHttpClient()
+        client = self._client(http)
+        results = []
+        thread = threading.Thread(target=lambda: results.append(
+            asyncio.run(client.acquire_token_for_client(resource="R"))))
+        thread.start()
+        self.assertTrue(http.started.wait(5))
+
+        async def main():
+            async with trio.open_nursery() as nursery:
+                async def call():
+                    results.append(await client.acquire_token_for_client(resource="R"))
+                nursery.start_soon(call)
+                await trio.sleep(0.02)
+                http.gate.set()
+
+        trio.run(main)
+        thread.join(10)
+        self.assertEqual(1, http.token_requests)
+        self.assertEqual(["AT1", "AT1"], [r["access_token"] for r in results])
+        trio.run(client.close)
+
+    def test_trio_is_detected_without_sniffio(self):
+        http = _GatedHttpClient()
+        http.gate.set()
+
+        async def main():
+            async with self._client(http) as client:
+                return await client.acquire_token_for_client(resource="R")
+
+        with patch.dict("sys.modules", {"sniffio": None}):
+            self.assertEqual("AT1", trio.run(main)["access_token"])
+
+    def test_awaiting_outside_an_event_loop_is_reported(self):
+        with patch.dict("sys.modules", {"sniffio": None}):
+            with self.assertRaises(RuntimeError):
+                msal.aio._current_async_library()
 
 
 if __name__ == "__main__":

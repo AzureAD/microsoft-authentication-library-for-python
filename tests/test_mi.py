@@ -199,6 +199,33 @@ class ClientTestCase(unittest.TestCase):
 
 class VmTestCase(ClientTestCase):
 
+    def _seed_aging_token(self):
+        self.app._token_cache.add({
+            "client_id": None, "scope": ["R"],  # As cached for system-assigned identity
+            "token_endpoint": "https://localhost/managed_identity",
+            "response": {"access_token": "old", "expires_in": 3600,
+                         "token_type": "Bearer", "refresh_in": -1},
+        })
+
+    def test_aging_token_is_refreshed_proactively(self):
+        self._seed_aging_token()
+        with patch.object(self.app._http_client.http_client, "get", return_value=MinimalResponse(
+                status_code=200, text='{"access_token": "new", "expires_in": "7200", "resource": "R"}',
+                )) as mocked:
+            result = self.app.acquire_token_for_client(resource="R")
+            self.assertEqual(("new", "identity_provider"), (result["access_token"], result["token_source"]))
+            self.assertAlmostEqual(time.time() + 3600, result["refresh_on"], delta=2)
+            self.assertEqual("cache", self.app.acquire_token_for_client(resource="R")["token_source"])
+            self.assertEqual(1, mocked.call_count)
+
+    def test_failed_refresh_of_aging_token_returns_it_and_is_throttled(self):
+        self._seed_aging_token()
+        with patch.object(self.app._http_client.http_client, "get", return_value=MinimalResponse(
+                status_code=503, text='{"error": "unavailable"}')) as mocked:
+            for _ in range(3):
+                result = self.app.acquire_token_for_client(resource="R")
+                self.assertEqual(("old", "cache"), (result["access_token"], result["token_source"]))
+            self.assertEqual(1, mocked.call_count, "Retry throttling should suppress repeated refreshes")
     def _test_happy_path(self) -> callable:
         expires_in = 7890  # We test a bigger than 7200 value here
         with patch.object(self.app._http_client, "get", return_value=MinimalResponse(

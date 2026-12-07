@@ -309,6 +309,7 @@ class PublicProtectedFlowTests(unittest.TestCase):
         ("msal.managed_identity.get_managed_identity_source", dict(return_value=DEFAULT_TO_VM)),
         ("msal._managed_identity_v2._BINDINGS", dict(new=OrderedDict())),
         ("msal._managed_identity_v2._FORCE_MINT", dict(new=set())),
+        ("msal._managed_identity_v2._REFRESH_BACKOFF", dict(new=OrderedDict())),
         ("msal._managed_identity_v2._MAA_CACHE", dict(new=_MaaTokenCache())),
         ("msal._managed_identity_v2._load_runtime", dict(return_value=self.runtime)),
         ("msal._managed_identity_v2._NativeKey", dict(return_value=self.signer)),
@@ -415,6 +416,50 @@ class PublicProtectedFlowTests(unittest.TestCase):
         self.assertEqual(caught.exception.system_error, 123)
         self.http.post.assert_not_called()
         self.runtime.request.assert_not_called()
+
+    def _aging_pop_token(self):
+        self.next_tokens = [dict(access_token="old", token_type="mtls_pop", expires_in=3600, refresh_in=-1)]
+        old = self._acquire(mtls_proof_of_possession=True)
+        self.assertLess(old["refresh_on"], time.time())
+        return old
+
+    def test_long_lived_token_gets_refresh_on_heuristic_like_v1(self):
+        self.next_tokens = [dict(access_token="long", token_type="mtls_pop", expires_in=7200)]
+        result = self._acquire(mtls_proof_of_possession=True)
+        self.assertAlmostEqual(time.time() + 3600, result["refresh_on"], delta=2)
+        cached = self._acquire(mtls_proof_of_possession=True)
+        self.assertEqual("cache", cached["token_source"])
+        self.assertEqual(result["refresh_on"], cached["refresh_on"])
+
+    def test_aging_token_is_refreshed_proactively(self):
+        old = self._aging_pop_token()
+        new = self._acquire(mtls_proof_of_possession=True)
+        self.assertEqual(("opaque-unit-token", "identity_provider"),
+                         (new["access_token"], new["token_source"]))
+        self.assertIs(old["binding_certificate"], new["binding_certificate"])
+        self.assertEqual("cache", self._acquire(mtls_proof_of_possession=True)["token_source"])
+        self.assertEqual(2, len(self.token_requests))
+
+    def test_failed_refresh_returns_still_valid_token_and_backs_off(self):
+        old = self._aging_pop_token()
+        self.next_tokens = [dict(error="temporarily_unavailable")]
+        with self.assertLogs("msal._managed_identity_v2", level="WARNING"):
+            fallback = self._acquire(mtls_proof_of_possession=True)
+        self.assertEqual(("old", "cache"), (fallback["access_token"], fallback["token_source"]))
+        self.assertIs(old["binding_certificate"], fallback["binding_certificate"])
+        self.assertEqual("old", self._acquire(mtls_proof_of_possession=True)["access_token"])
+        self.assertEqual(2, len(self.token_requests), "A failed refresh should back off")
+        from msal._managed_identity_v2 import _REFRESH_BACKOFF
+        _REFRESH_BACKOFF.clear()  # As if the back-off elapsed
+        self.assertEqual("opaque-unit-token", self._acquire(mtls_proof_of_possession=True)["access_token"])
+        self.assertEqual(3, len(self.token_requests))
+
+    def test_refresh_after_binding_rejection_does_not_return_token_bound_to_rejected_key(self):
+        self._aging_pop_token()
+        self.next_tokens = [dict(error="invalid_client"), dict(error="temporarily_unavailable")]
+        with self.assertRaises(_V2Error) as caught:
+            self._acquire(mtls_proof_of_possession=True)
+        self.assertEqual("temporarily_unavailable", caught.exception.error_code)
 
     def test_force_refresh_remints_leaf_but_reuses_fresh_attestation_generation(self):
         first = self._acquire(mtls_proof_of_possession=True, with_attestation_support=True)
@@ -643,6 +688,28 @@ class PublicProtectedFlowTests(unittest.TestCase):
         asyncio.run(scenario())
         self.assertEqual(1, len(self.token_requests))
         self.assertEqual(2, v2_acquire.call_count, "Five concurrent calls share one, then one cache hit")
+
+    def test_async_callers_in_refresh_window_cause_one_refresh_with_or_without_coalescing(self):
+        import msal.aio
+        self._aging_pop_token()
+
+        async def scenario():
+            # Each client coalesces its own callers; the two clients' workers
+            # are serialized by the process-wide policy lock instead.
+            clients = [msal.aio.ManagedIdentityClient(
+                SystemAssignedManagedIdentity(), http_client=self.http,
+                token_cache=self.cache, client_capabilities=["CP1"]) for _ in range(2)]
+            try:
+                return await asyncio.gather(*[client.acquire_token_for_client(
+                    resource="https://vault.example", mtls_proof_of_possession=True)
+                    for client in clients for _ in range(4)])
+            finally:
+                for client in clients:
+                    await client.close()
+
+        results = asyncio.run(scenario())
+        self.assertEqual(2, len(self.token_requests), "One refresh for all eight callers")
+        self.assertEqual({"opaque-unit-token"}, {r["access_token"] for r in results})
 
     def test_restart_reattaches_persisted_leaf_before_returning_serialized_pop_token(self):
         from msal._managed_identity_v2 import _BINDINGS

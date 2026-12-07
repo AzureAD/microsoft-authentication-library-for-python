@@ -50,6 +50,8 @@ _BINDINGS, _POLICY_LOCKS = OrderedDict(), weakref.WeakValueDictionary()
 # Failed store deletion must stay invalid across clients until replacement persists.
 _FORCE_MINT = set()
 _CACHE_LOCK = threading.Lock()
+# After a failed proactive refresh, serve the still-valid cached token for a while
+_REFRESH_BACKOFF, _REFRESH_RETRY_AFTER = OrderedDict(), 60
 logger = logging.getLogger(__name__)
 
 
@@ -755,26 +757,50 @@ class _V2Client:
                 raise failure from error
             data = dict(policy_data, mi_v2_binding_id=binding.key_id if pop else "")
             cache = self.owner._token_cache
+            aging = None  # A still-valid token whose refresh_on has passed
+            backoff_key = (policy, resource)
             if not force and not claims_challenge:
                 for entry in cache.search(cache.CredentialType.ACCESS_TOKEN, target=[resource], query=dict(
                         client_id=client_id, environment="localhost", realm="managed_identity",
                         home_account_id=None, ext_cache_key=_compute_ext_cache_key(data))):
                     now = time.time()
-                    if (isinstance(entry.get("token_type"), str)
+                    if not (isinstance(entry.get("token_type"), str)
                             and entry["token_type"].lower() == mode
-                            and int(entry["expires_on"]) > now + 300
-                            and int(entry.get("refresh_on", entry["expires_on"])) > now):
-                        return dict(access_token=entry["secret"], token_type=entry["token_type"],
-                                    expires_in=int(int(entry["expires_on"]) - now), token_source="cache",
-                                    binding_certificate=binding if pop else None)
+                            and int(entry["expires_on"]) > now + 300):
+                        continue
+                    hit = dict(access_token=entry["secret"], token_type=entry["token_type"],
+                               expires_in=int(int(entry["expires_on"]) - now), token_source="cache",
+                               binding_certificate=binding if pop else None)
+                    if "refresh_on" in entry:
+                        hit["refresh_on"] = int(entry["refresh_on"])
+                    if int(entry.get("refresh_on", entry["expires_on"])) > now:
+                        return hit
+                    aging = hit
+                    break
+                if aging is not None:
+                    with _CACHE_LOCK:
+                        retry_at = _REFRESH_BACKOFF.get(backoff_key, 0)
+                    if retry_at > time.time():
+                        return aging  # A recent proactive refresh failed; do not hammer
             for attempt in range(2):
                 try:
                     result = self._exchange(binding, mode, resource, claims)
                     break
-                except (_V2Error, _NativeMtlsError, ConnectionResetError, requests.ConnectionError) as error:
+                except (_V2Error, _NativeMtlsError, ConnectionResetError,
+                        requests.RequestException) as error:
                     rejected = (isinstance(error, _V2Error) and error.error_code == "invalid_client"
                                 or _is_binding_rejection(error))
                     if not rejected:
+                        if aging is not None:
+                            # Proactive refresh is best effort: the cached token is still valid
+                            logger.warning(
+                                "Managed identity token refresh failed; using the cached token. %s",
+                                getattr(error, "error_code", type(error).__name__))
+                            with _CACHE_LOCK:
+                                _REFRESH_BACKOFF[backoff_key] = time.time() + _REFRESH_RETRY_AFTER
+                                while len(_REFRESH_BACKOFF) > 128:
+                                    _REFRESH_BACKOFF.popitem(last=False)
+                            return aging
                         raise
                     with _CACHE_LOCK:
                         if _BINDINGS.get(policy) is binding:
@@ -784,11 +810,19 @@ class _V2Client:
                     _FORCE_MINT.add(policy)
                     if attempt:
                         raise
+                    aging = None  # Tokens bound to the rejected key are not a fallback
                     binding = self._binding(policy, resource if pop else None, attested, ca_bundle)
                     data["mi_v2_binding_id"] = binding.key_id if pop else ""
+            now = time.time()
+            if "refresh_in" not in result and result["expires_in"] >= 7200:
+                result["refresh_in"] = int(result["expires_in"] / 2)  # Same heuristic as v1
             cache.add(dict(
                 client_id=client_id, scope=[resource], token_endpoint="https://localhost/managed_identity",
-                response=result, params={}, data=data))
+                response=result, params={}, data=data), now=now)
+            with _CACHE_LOCK:
+                _REFRESH_BACKOFF.pop(backoff_key, None)
+            if "refresh_in" in result:
+                result["refresh_on"] = int(now + result["refresh_in"])
             result.update(token_source="identity_provider", binding_certificate=binding if pop else None)
             return result
 

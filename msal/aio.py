@@ -1,10 +1,15 @@
-"""Asyncio-friendly wrappers for MSAL token acquisition.
+"""Async wrappers for MSAL token acquisition, for asyncio and trio.
 
 The synchronous MSAL clients remain the single implementation of the protocol,
 token cache, refresh and mTLS logic. These wrappers run each blocking operation
 on a worker thread, so the synchronous code keeps its existing thread-safety
 guarantees (token-cache locks, managed identity binding locks, blocking native
 transports) and never blocks the event loop.
+
+The wrappers can be awaited from asyncio or trio. The running library is
+detected with ``sniffio`` when it is installed, and otherwise by looking for a
+running asyncio loop and then a running trio run. Neither trio nor sniffio is
+a dependency of MSAL.
 
 On top of that, these wrappers add:
 
@@ -13,14 +18,25 @@ On top of that, these wrappers add:
   network acquisition rather than a burst. Calls that request a fresh token
   (``force_refresh`` or ``claims_challenge``) are never coalesced.
 * Cancellation isolation. Cancelling or timing out one awaiting caller does not
-  cancel the shared acquisition or affect other callers. A started worker
-  cannot be interrupted; it completes and updates the token cache.
+  cancel the shared acquisition or affect other callers. Cancellation only
+  abandons the caller's wait: a network call already running on a worker
+  thread cannot be interrupted, so it runs to completion (bounded by the
+  synchronous client's own timeouts) and still updates the token cache.
 * Event-loop independence. In-flight state uses thread-safe futures, so one
-  wrapper can be shared by event loops running in different threads.
+  wrapper can be shared by event loops, asyncio or trio, in different threads.
 * Context propagation. ``contextvars`` (for example, tracing context) are
   copied from the caller that starts an acquisition into its worker.
 * Optional back-pressure. ``max_concurrency`` bounds how many calls occupy
   worker threads at once; further calls wait in a FIFO queue.
+
+Proactive refresh is owned by MSAL. When a cached token's ``refresh_on`` has
+passed, the next acquisition refreshes it; concurrent identical callers share
+that one refresh. If the refresh fails while the cached token is still valid,
+callers receive the cached token instead of an error, and MSAL throttles
+further refresh attempts. Callers therefore do not need their own refresh
+timer: they can call ``acquire_token_for_client`` before each use, and use the
+returned ``refresh_on`` only for diagnostics. The refresh runs in the
+triggering call, not in the background, so that call pays its latency.
 
 Usage::
 
@@ -36,6 +52,7 @@ import concurrent.futures
 import contextvars
 import functools
 import inspect
+import sys
 import threading
 
 from .application import ConfidentialClientApplication as _SyncConfidentialClient
@@ -92,6 +109,50 @@ def _call_key(name, func, args, kwargs):
     bound.apply_defaults()
     frozen = _freeze(bound.arguments)
     return None if frozen is _NOT_HASHABLE else (name, frozen)
+
+
+def _current_async_library():
+    """Return "asyncio" or "trio", without requiring either sniffio or trio."""
+    try:
+        import sniffio
+    except ImportError:
+        pass
+    else:
+        try:
+            return sniffio.current_async_library()
+        except sniffio.AsyncLibraryNotFoundError:
+            pass
+    try:
+        asyncio.get_running_loop()
+        return "asyncio"
+    except RuntimeError:
+        pass
+    trio = sys.modules.get("trio")  # Only consulted if the caller already uses trio
+    if trio is not None:
+        try:
+            trio.lowlevel.current_trio_token()
+            return "trio"
+        except RuntimeError:
+            pass
+    raise RuntimeError("msal.aio must be awaited from an asyncio or trio event loop.")
+
+
+async def _await_in_trio(future):
+    import trio
+    token = trio.lowlevel.current_trio_token()
+    done = trio.Event()
+
+    def wake(_):
+        try:
+            token.run_sync_soon(done.set)
+        except trio.RunFinishedError:  # The caller's trio run already ended
+            pass
+
+    future.add_done_callback(wake)
+    # Cancellation abandons only this wait. The shared concurrent future, and
+    # therefore other callers and the running worker, are not affected.
+    await done.wait()
+    return future.result()
 
 
 def _requests_fresh_token(kwargs):
@@ -200,6 +261,8 @@ class _AsyncRunner(object):
 
     @staticmethod
     async def _await(future):
+        if _current_async_library() == "trio":
+            return await _await_in_trio(future)
         wrapped = asyncio.wrap_future(future)
         # Retrieve the outcome even if every awaiting caller is cancelled,
         # to avoid "exception was never retrieved" warnings.
