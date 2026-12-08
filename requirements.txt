@@ -6,6 +6,9 @@ python-dotenv>=0.21,<2
 pytest-benchmark>=4,<5
 perf_baseline>=0.1,<0.2
 
+# Test-only: runs msal.aio's trio tests (they are skipped without it). Pulls in sniffio.
+trio>=0.25,<1
+
 # For lab_config.py to fetch test secrets from Key Vault
 azure-identity>=1.12,<2
 azure-keyvault-secrets>=4.6,<5

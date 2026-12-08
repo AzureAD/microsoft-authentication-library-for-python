@@ -13,10 +13,15 @@ a dependency of MSAL.
 
 On top of that, these wrappers add:
 
-* Single-flight acquisition. Concurrent identical ``acquire_token_for_client``
-  calls share one worker, so a cold cache or an expiring token causes one
-  network acquisition rather than a burst. Calls that request a fresh token
-  (``force_refresh`` or ``claims_challenge``) are never coalesced.
+* Single-flight acquisition. Concurrent identical ``acquire_token_for_client``,
+  ``acquire_token_silent``, ``acquire_token_silent_with_error`` and
+  ``acquire_token_on_behalf_of`` calls share one worker, so a cold cache or an
+  expiring token causes one network acquisition (or one refresh-token
+  redemption) rather than a burst. Calls are identical when every argument,
+  including the whole ``account`` dict or ``user_assertion``, is equal. Calls
+  that request a fresh token (``force_refresh`` or ``claims_challenge``), or
+  have unhashable arguments, are never coalesced. Each caller receives its own
+  copy of the result dict.
 * Cancellation isolation. Cancelling or timing out one awaiting caller does not
   cancel the shared acquisition or affect other callers. Cancellation only
   abandons the caller's wait: a network call already running on a worker
@@ -404,32 +409,42 @@ class ConfidentialClientApplication(_AsyncClientBase):
         app = await self._get_app()
         return await self._runner.run(getattr(app, name), *args, **kwargs)
 
+    async def _call_once(self, name, *args, **kwargs):
+        # Identical concurrent calls share one acquisition, and so one refresh.
+        # The key covers every bound argument; a whole account dict is keyed,
+        # because the silent flow reads more than its home_account_id.
+        app = await self._get_app()
+        func = getattr(app, name)
+        key = None if _requests_fresh_token(kwargs) else _call_key(name, func, args, kwargs)
+        return await self._runner.run_once(key, func, *args, **kwargs)
+
     async def acquire_token_for_client(self, scopes, claims_challenge=None, **kwargs):
         """Async counterpart of
         :meth:`msal.ConfidentialClientApplication.acquire_token_for_client`."""
-        app = await self._get_app()
-        func = app.acquire_token_for_client
-        call_kwargs = dict(kwargs, claims_challenge=claims_challenge)
-        key = None if _requests_fresh_token(call_kwargs) else _call_key(
-            "acquire_token_for_client", func, (scopes,), call_kwargs)
-        return await self._runner.run_once(
-            key, app.acquire_token_for_client,
-            scopes, claims_challenge=claims_challenge, **kwargs)
+        return await self._call_once(
+            "acquire_token_for_client", scopes, claims_challenge=claims_challenge, **kwargs)
 
     async def acquire_token_on_behalf_of(self, user_assertion, scopes, **kwargs):
         """Async counterpart of
-        :meth:`msal.ConfidentialClientApplication.acquire_token_on_behalf_of`."""
-        return await self._call(
+        :meth:`msal.ConfidentialClientApplication.acquire_token_on_behalf_of`.
+
+        Identical concurrent calls share one acquisition."""
+        return await self._call_once(
             "acquire_token_on_behalf_of", user_assertion, scopes, **kwargs)
 
     async def acquire_token_silent(self, scopes, account, **kwargs):
-        """Async counterpart of :meth:`msal.ClientApplication.acquire_token_silent`."""
-        return await self._call("acquire_token_silent", scopes, account, **kwargs)
+        """Async counterpart of :meth:`msal.ClientApplication.acquire_token_silent`.
+
+        Identical concurrent calls share one acquisition, so callers that find
+        an expired or aging token cause one refresh."""
+        return await self._call_once("acquire_token_silent", scopes, account, **kwargs)
 
     async def acquire_token_silent_with_error(self, scopes, account, **kwargs):
         """Async counterpart of
-        :meth:`msal.ClientApplication.acquire_token_silent_with_error`."""
-        return await self._call(
+        :meth:`msal.ClientApplication.acquire_token_silent_with_error`.
+
+        Identical concurrent calls share one acquisition."""
+        return await self._call_once(
             "acquire_token_silent_with_error", scopes, account, **kwargs)
 
     async def acquire_token_by_authorization_code(self, code, scopes, **kwargs):

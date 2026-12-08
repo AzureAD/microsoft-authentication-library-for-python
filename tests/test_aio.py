@@ -11,6 +11,7 @@ from unittest.mock import patch
 import msal
 import msal.aio
 from tests.http_client import MinimalResponse
+from tests.test_token_cache import build_id_token, build_response
 
 
 _TENANT_DISCOVERY = json.dumps({
@@ -23,7 +24,8 @@ _TENANT_DISCOVERY = json.dumps({
 class _GatedHttpClient(object):
     """Fake IdP whose token responses wait until the test opens the gate."""
 
-    def __init__(self, *, fail_first=False, fail_after_first=False, first_refresh_in=None):
+    def __init__(self, *, fail_first=False, fail_after_first=False, first_refresh_in=None,
+                 expires_in=3600):
         self.gate = threading.Event()
         self.started = threading.Event()
         self.token_requests = 0
@@ -31,6 +33,7 @@ class _GatedHttpClient(object):
         self._fail_first = fail_first
         self._fail_after_first = fail_after_first
         self._first_refresh_in = first_refresh_in
+        self._expires_in = expires_in
         self._lock = threading.Lock()
 
     def _token(self):
@@ -44,7 +47,7 @@ class _GatedHttpClient(object):
         if self._fail_first and count == 1 or self._fail_after_first and count > 1:
             return MinimalResponse(status_code=400, text=json.dumps({
                 "error": "invalid_request", "error_description": "fails"}))
-        payload = {"access_token": "AT%d" % count, "expires_in": "3600",
+        payload = {"access_token": "AT%d" % count, "expires_in": str(self._expires_in),
                    "resource": "R", "token_type": "Bearer"}
         if count == 1 and self._first_refresh_in is not None:
             payload["refresh_in"] = self._first_refresh_in
@@ -60,8 +63,15 @@ class _GatedHttpClient(object):
         return self._token()
 
 
-async def _until(event):
+async def _until(event, timeout=10, calls=()):
+    deadline = time.monotonic() + timeout
     while not event.is_set():
+        done = [c for c in calls if c.done()]
+        if done:  # A call finished without reaching the fake IdP
+            await asyncio.gather(*done)
+            raise AssertionError("A call completed before the fake IdP was reached")
+        if time.monotonic() > deadline:
+            raise AssertionError("Timed out waiting for the fake IdP to be reached")
         await asyncio.sleep(0.005)
 
 
@@ -262,6 +272,66 @@ class ManagedIdentityAsyncTestCase(unittest.IsolatedAsyncioTestCase):
             self.assertEqual({("old", "cache")},
                              {(r["access_token"], r["token_source"]) for r in results})
 
+    async def test_azure_identity_style_get_token_info_shares_one_acquisition(self):
+        http = _GatedHttpClient(expires_in=7200)  # MSAL sets refresh_on at half-life
+        async with _AzureIdentityStyleCredential(self._client(http)) as credential:
+            before = int(time.time())
+            calls = [asyncio.ensure_future(credential.get_token_info("R/.default"))
+                     for _ in range(25)]
+            await _until(http.started)
+            await asyncio.sleep(0.02)
+            http.gate.set()
+            infos = await asyncio.gather(*calls)
+            after = int(time.time())
+            self.assertEqual(1, http.token_requests)
+            self.assertEqual({("AT1", "Bearer")}, {(i.token, i.token_type) for i in infos})
+            for info in infos:
+                self.assertTrue(before + 7200 <= info.expires_on <= after + 7200)
+                self.assertTrue(before + 3600 <= info.refresh_on <= after + 3600)
+            cached = await credential.get_token_info("R/.default")
+            self.assertEqual(1, http.token_requests, "A later call is served from cache")
+            self.assertEqual("AT1", cached.token)
+            # The cached refresh_on is stamped by a separate clock read
+            self.assertLessEqual(abs(cached.refresh_on - infos[0].refresh_on), 1)
+
+
+class _AccessTokenInfo(object):
+    """Mimics azure.core.credentials.AccessTokenInfo, without depending on azure-core."""
+
+    def __init__(self, token, expires_on, *, token_type="Bearer", refresh_on=None):
+        self.token, self.expires_on = token, expires_on
+        self.token_type, self.refresh_on = token_type, refresh_on
+
+
+class _AzureIdentityStyleCredential(object):
+    """A minimal AsyncTokenCredential-style adapter, as azure-identity would write it.
+
+    It relies on MSAL for caching, single-flight and proactive refresh, so it
+    keeps no refresh timer of its own."""
+
+    def __init__(self, client):
+        self._client = client
+
+    async def get_token_info(self, *scopes, options=None):
+        resource = scopes[0][:-len("/.default")] if scopes[0].endswith("/.default") else scopes[0]
+        result = await self._client.acquire_token_for_client(resource=resource)
+        if "access_token" not in result:
+            raise RuntimeError(result.get("error_description") or result.get("error"))
+        now = int(time.time())
+        return _AccessTokenInfo(
+            result["access_token"], now + int(result["expires_in"]),
+            token_type=result.get("token_type", "Bearer"),
+            refresh_on=int(result["refresh_on"]) if "refresh_on" in result else None)
+
+    async def close(self):
+        await self._client.close()
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc_info):
+        await self.close()
+
 
 @patch.dict(os.environ, {}, clear=True)
 class ManagedIdentityV2AsyncTestCase(unittest.IsolatedAsyncioTestCase):
@@ -438,6 +508,77 @@ class ConfidentialClientAsyncTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({("AT1", "cache")},
                          {(r["access_token"], r["token_source"]) for r in results})
 
+    @staticmethod
+    def _cache_with_expiring_user_tokens(*uids):
+        cache = msal.TokenCache()
+        for uid in uids:
+            cache.add({
+                "client_id": "client_id", "scope": ["s"],
+                "token_endpoint": "https://login.example.com/tenant/oauth2/v2.0/token",
+                "response": build_response(
+                    uid=uid, utid="tenant", access_token="old-" + uid,
+                    expires_in=60,  # Within MSAL's 5-minute margin, so silent refreshes
+                    refresh_token="rt-" + uid, id_token=build_id_token(
+                        aud="client_id", oid=uid, preferred_username=uid + "@example.com")),
+            })
+        return cache
+
+    @staticmethod
+    async def _released_together(http, *coroutines):
+        calls = [asyncio.ensure_future(c) for c in coroutines]
+        try:
+            await _until(http.started, calls=calls)
+            await asyncio.sleep(0.05)  # Let every distinct call reach the fake IdP
+        finally:
+            http.gate.set()
+        return await asyncio.wait_for(asyncio.gather(*calls), 20)
+
+    async def test_concurrent_silent_callers_with_expired_token_redeem_one_refresh_token(self):
+        for method in ("acquire_token_silent", "acquire_token_silent_with_error"):
+            http = _GatedHttpClient()
+            async with self._app(http, token_cache=self._cache_with_expiring_user_tokens(
+                    "u1")) as app:
+                account, = await app.get_accounts()
+                results = await self._released_together(
+                    http, *[getattr(app, method)(["s"], account) for _ in range(10)])
+            self.assertEqual(1, http.token_requests, method)
+            self.assertEqual({"AT1"}, {r["access_token"] for r in results}, method)
+            results[0]["access_token"] = "mutated"
+            self.assertEqual("AT1", results[1]["access_token"], "Each caller owns its dict")
+
+    async def test_silent_calls_for_distinct_accounts_or_scopes_are_not_shared(self):
+        http = _GatedHttpClient()
+        async with self._app(http, token_cache=self._cache_with_expiring_user_tokens(
+                "u1", "u2")) as app:
+            accounts = sorted(await app.get_accounts(), key=lambda a: a["username"])
+            self.assertEqual(2, len(accounts))
+            results = await self._released_together(http, *(
+                [app.acquire_token_silent(["s"], accounts[0]) for _ in range(3)]
+                + [app.acquire_token_silent(["s"], accounts[1]) for _ in range(3)]
+                + [app.acquire_token_silent(["s2"], accounts[0]) for _ in range(3)]))
+        self.assertEqual(3, http.token_requests, "One refresh per distinct account or scope")
+        self.assertEqual(3, len({r["access_token"] for r in results}))
+
+    async def test_forced_silent_refreshes_are_not_shared(self):
+        http = _GatedHttpClient()
+        async with self._app(http, token_cache=self._cache_with_expiring_user_tokens(
+                "u1")) as app:
+            account, = await app.get_accounts()
+            await self._released_together(http, *[app.acquire_token_silent(
+                ["s"], account, force_refresh=True) for _ in range(3)])
+        self.assertEqual(3, http.token_requests)
+
+    async def test_concurrent_identical_obo_calls_share_one_request(self):
+        http = _GatedHttpClient()
+        async with self._app(http) as app:
+            results = await self._released_together(http, *(
+                [app.acquire_token_on_behalf_of("assertion-1", ["s"]) for _ in range(10)]
+                + [app.acquire_token_on_behalf_of("assertion-2", ["s"]) for _ in range(5)]))
+        self.assertEqual(2, http.token_requests, "One request per distinct assertion")
+        self.assertEqual(1, len({r["access_token"] for r in results[:10]}))
+        self.assertEqual(1, len({r["access_token"] for r in results[10:]}))
+        self.assertNotEqual(results[0]["access_token"], results[10]["access_token"])
+
 
 try:
     import trio
@@ -445,9 +586,10 @@ except ImportError:  # trio is optional
     trio = None
 
 
-async def _trio_until(event):
-    while not event.is_set():
-        await trio.sleep(0.005)
+async def _trio_until(event, timeout=10):
+    with trio.fail_after(timeout):
+        while not event.is_set():
+            await trio.sleep(0.005)
 
 
 @unittest.skipUnless(trio, "trio is not installed")
