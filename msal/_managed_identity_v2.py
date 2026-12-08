@@ -731,6 +731,17 @@ class _V2Client:
         result["expires_in"] = expiry
         return result
 
+    @staticmethod
+    def _fall_back(aging, backoff_key, error):
+        # Proactive refresh is best effort, like v1: the cached token is still valid
+        logger.warning("Managed identity token refresh failed; using the cached token. %s",
+                       getattr(error, "error_code", None) or type(error).__name__)
+        with _CACHE_LOCK:
+            _REFRESH_BACKOFF[backoff_key] = time.time() + _REFRESH_RETRY_AFTER
+            while len(_REFRESH_BACKOFF) > 128:
+                _REFRESH_BACKOFF.popitem(last=False)
+        return aging
+
     def acquire(self, resource, *, pop, attested, floor, force, claims_challenge):
         _resource_scope(resource)
         ca_bundle = _trust_bundle(self.http)
@@ -786,21 +797,12 @@ class _V2Client:
                 try:
                     result = self._exchange(binding, mode, resource, claims)
                     break
-                except (_V2Error, _NativeMtlsError, ConnectionResetError,
-                        requests.RequestException) as error:
+                except (_V2Error, _NativeMtlsError, ConnectionResetError, requests.ConnectionError) as error:
                     rejected = (isinstance(error, _V2Error) and error.error_code == "invalid_client"
                                 or _is_binding_rejection(error))
                     if not rejected:
                         if aging is not None:
-                            # Proactive refresh is best effort: the cached token is still valid
-                            logger.warning(
-                                "Managed identity token refresh failed; using the cached token. %s",
-                                getattr(error, "error_code", type(error).__name__))
-                            with _CACHE_LOCK:
-                                _REFRESH_BACKOFF[backoff_key] = time.time() + _REFRESH_RETRY_AFTER
-                                while len(_REFRESH_BACKOFF) > 128:
-                                    _REFRESH_BACKOFF.popitem(last=False)
-                            return aging
+                            return self._fall_back(aging, backoff_key, error)
                         raise
                     with _CACHE_LOCK:
                         if _BINDINGS.get(policy) is binding:
@@ -813,6 +815,10 @@ class _V2Client:
                     aging = None  # Tokens bound to the rejected key are not a fallback
                     binding = self._binding(policy, resource if pop else None, attested, ca_bundle)
                     data["mi_v2_binding_id"] = binding.key_id if pop else ""
+                except requests.RequestException as error:  # Unchanged unless refreshing
+                    if aging is not None:
+                        return self._fall_back(aging, backoff_key, error)
+                    raise
             now = time.time()
             if "refresh_in" not in result and result["expires_in"] >= 7200:
                 result["refresh_in"] = int(result["expires_in"] / 2)  # Same heuristic as v1
