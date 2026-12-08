@@ -53,14 +53,21 @@ def _init_broker(enable_pii_log):  # Make it a function to allow mocking
 def _certificate_pem_blocks(content):
     # Returns the base64 bodies of PEM CERTIFICATE blocks, in input order.
     # Other labels (e.g. PRIVATE KEY or CERTIFICATE REQUEST) are not delimiters.
-    # Raises ValueError for an unmatched, nested or truncated CERTIFICATE delimiter.
+    # Raises ValueError for an unmatched, nested or truncated CERTIFICATE delimiter,
+    # including one whose surrounding dashes are incomplete.
     bodies, body_start = [], None
     for delimiter in re.finditer(
-            r'-----(BEGIN|END) CERTIFICATE-----', content, re.I):
-        is_begin = delimiter.group(1).upper() == "BEGIN"
-        if is_begin and body_start is None:
+            # At most 5 dashes on each side, so adjacent delimiters stay separate
+            r'(-{0,5})(?<![A-Za-z0-9])(BEGIN|END) CERTIFICATE(?![ \t]*\w)(-{0,5})',
+            content, re.I):
+        leading, kind, trailing = delimiter.groups()
+        if not leading and not trailing:  # Plain text, not a PEM boundary line
+            continue
+        if len(leading) != 5 or len(trailing) != 5:
+            raise ValueError()
+        if kind.upper() == "BEGIN" and body_start is None:
             body_start = delimiter.end()
-        elif not is_begin and body_start is not None:
+        elif kind.upper() == "END" and body_start is not None:
             bodies.append(content[body_start:delimiter.start()])
             body_start = None
         else:  # A BEGIN inside a block, or an END outside of any block

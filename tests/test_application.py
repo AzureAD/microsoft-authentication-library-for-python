@@ -11,6 +11,7 @@ import warnings
 from unittest.mock import patch, Mock
 from requests.exceptions import ConnectionError as RequestsConnectionError
 from cryptography import x509
+from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 import msal
@@ -40,14 +41,14 @@ class TestHelperExtractCerts(unittest.TestCase):  # It is used by SNI scenario
 
     @classmethod
     def setUpClass(cls):
-        key = ec.generate_private_key(ec.SECP256R1())
+        key = ec.generate_private_key(ec.SECP256R1(), default_backend())
         name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "test")])
         cls.certs = [
             x509.CertificateBuilder().subject_name(name).issuer_name(name)
             .public_key(key.public_key()).serial_number(serial)
             .not_valid_before(datetime.datetime(2020, 1, 1))
             .not_valid_after(datetime.datetime(2030, 1, 1))
-            .sign(key, hashes.SHA256())
+            .sign(key, hashes.SHA256(), default_backend())
             for serial in (1, 2)]
         cls.pem = [
             cert.public_bytes(serialization.Encoding.PEM).decode("ascii")
@@ -73,7 +74,8 @@ class TestHelperExtractCerts(unittest.TestCase):  # It is used by SNI scenario
         with open(os.path.join(
                 os.path.dirname(__file__), "certificate-with-password.pem")) as f:
             combined = f.read()
-        cert = x509.load_pem_x509_certificate(combined.encode("ascii"))
+        cert = x509.load_pem_x509_certificate(
+            combined.encode("ascii"), default_backend())
         expected = base64.b64encode(
             cert.public_bytes(serialization.Encoding.DER)).decode("ascii")
         self.assertEqual([expected], extract_certs(combined))
@@ -121,6 +123,20 @@ class TestHelperExtractCerts(unittest.TestCase):  # It is used by SNI scenario
             "leading end closing another label": "-----BEGIN PUBLIC KEY-----\n"
                 "{}\n{}\n{}".format(encoded, end, valid),
             "lowercase trailing begin": valid + "\n" + begin.lower() + "\n" + encoded,
+            "begin missing one trailing dash":
+                valid + "\n-----BEGIN CERTIFICATE----\ninvalid",
+            "begin missing all trailing dashes":
+                valid + "\n-----BEGIN CERTIFICATE\ninvalid",
+            "begin missing one leading dash":
+                valid + "\n----BEGIN CERTIFICATE-----\ninvalid",
+            "leading begin missing one trailing dash":
+                "-----BEGIN CERTIFICATE----\ninvalid\n" + valid,
+            "complete block with truncated begin":
+                valid + "\n-----BEGIN CERTIFICATE----\n" + encoded + "\n" + end,
+            "complete block with truncated end":
+                valid + "\n" + begin + "\n" + encoded + "\n-----END CERTIFICATE----",
+            "lowercase begin missing one trailing dash":
+                valid + "\n-----begin certificate----\n" + encoded,
         }
         for name, content in invalid_contents.items():
             with self.subTest(name):
@@ -135,6 +151,12 @@ class TestHelperExtractCerts(unittest.TestCase):  # It is used by SNI scenario
             "-----END TRUSTED CERTIFICATE-----\n" + self.pem[1])
         self.assertEqual(self.encoded, extract_certs(combined))
 
+    def test_extract_certificates_with_adjacent_delimiters(self):
+        chain = "".join(
+            "-----BEGIN CERTIFICATE-----" + value + "-----END CERTIFICATE-----"
+            for value in self.encoded)
+        self.assertEqual(self.encoded, extract_certs(chain))
+
     def test_reject_certificate_with_invalid_encoded_version(self):
         der = bytearray(self.der[0])
         version_v3 = bytes([0xa0, 0x03, 0x02, 0x01, 0x02])  # [0] EXPLICIT INTEGER 2
@@ -142,7 +164,7 @@ class TestHelperExtractCerts(unittest.TestCase):  # It is used by SNI scenario
         self.assertNotEqual(-1, index)
         der[index + len(version_v3) - 1] = 3  # Not a defined X.509 version
         with self.assertRaises(x509.InvalidVersion):  # Guard the fixture itself
-            x509.load_der_x509_certificate(bytes(der))
+            x509.load_der_x509_certificate(bytes(der), default_backend())
         encoded = base64.b64encode(bytes(der)).decode("ascii")
         for content in (
                 encoded,

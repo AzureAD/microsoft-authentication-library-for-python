@@ -22,7 +22,8 @@ class TestClientCredentialWithOptionalThumbprint(unittest.TestCase):
             serialization.NoEncryption()).decode()
 
     test_certificate = x509.load_pem_x509_certificate(
-        Path(__file__).with_name("certificate-with-password.pem").read_bytes()
+        Path(__file__).with_name("certificate-with-password.pem").read_bytes(),
+        default_backend()
         ).public_bytes(serialization.Encoding.PEM).decode("ascii")
 
     def _setup_mocks(self, mock_authority_class, authority="https://login.microsoftonline.com/common"):
@@ -168,7 +169,8 @@ class TestClientCredentialWithOptionalThumbprint(unittest.TestCase):
             expected_thumbprint_value=manual_thumbprint,
             has_x5c=True  # x5c should still be present
         )
-        cert = x509.load_pem_x509_certificate(self.test_certificate.encode("ascii"))
+        cert = x509.load_pem_x509_certificate(
+            self.test_certificate.encode("ascii"), default_backend())
         self.assertEqual(
             [base64.b64encode(cert.public_bytes(
                 serialization.Encoding.DER)).decode("ascii")],
