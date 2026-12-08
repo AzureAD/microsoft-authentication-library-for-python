@@ -145,7 +145,8 @@ class ManagedIdentityAsyncTestCase(unittest.IsolatedAsyncioTestCase):
             result = await client.acquire_token_for_client(resource="R")
             self.assertEqual("AT2", result["access_token"], "A failure must not be reused")
 
-    def test_client_can_be_shared_by_event_loops_in_different_threads(self):
+    def test_client_can_be_used_by_event_loops_in_different_threads(self):
+        # Coalescing is per event loop; every loop still gets a valid token
         http = _GatedHttpClient()
         client = self._client(http)
         results = []
@@ -157,12 +158,23 @@ class ManagedIdentityAsyncTestCase(unittest.IsolatedAsyncioTestCase):
         for thread in threads:
             thread.start()
         self.assertTrue(http.started.wait(5))
-        time.sleep(0.05)  # Let other loops join the in-flight acquisition
+        time.sleep(0.05)
         http.gate.set()
         for thread in threads:
             thread.join(10)
         self.assertEqual(4, len(results))
-        self.assertTrue(all(r["access_token"] == "AT1" for r in results))
+        self.assertTrue(all(r.get("access_token") for r in results))
+        self.assertLessEqual(http.token_requests, 4)
+        asyncio.run(client.close())
+
+    def test_client_can_be_reused_by_successive_asyncio_runs(self):
+        http = _GatedHttpClient()
+        http.gate.set()
+        client = self._client(http, max_concurrency=1)
+        first = asyncio.run(client.acquire_token_for_client(resource="R"))
+        second = asyncio.run(client.acquire_token_for_client(resource="R"))
+        self.assertEqual("AT1", first["access_token"])
+        self.assertEqual("cache", second["token_source"])
         asyncio.run(client.close())
 
     async def test_tokens_are_shared_with_a_sync_client_through_the_cache(self):
@@ -224,7 +236,7 @@ class ManagedIdentityAsyncTestCase(unittest.IsolatedAsyncioTestCase):
             await _until(http.started)
             await asyncio.sleep(0.05)
             self.assertEqual(2, http.token_requests, "Only two calls may run at once")
-            self.assertEqual(4, len(client._runner._queue))
+            self.assertEqual(4, len(client._runner._scope.waiting))
             http.gate.set()
             results = await asyncio.gather(*calls)
             self.assertEqual(6, http.token_requests)
@@ -688,7 +700,8 @@ class TrioTestCase(unittest.TestCase):
         self.assertEqual("AT1", outcomes["running"])
         self.assertIsInstance(outcomes["queued"], RuntimeError)
 
-    def test_trio_and_asyncio_callers_share_one_acquisition(self):
+    def test_trio_and_asyncio_callers_can_share_one_client(self):
+        # Coalescing is per event loop, so each library makes its own request
         http = _GatedHttpClient()
         client = self._client(http)
         results = []
@@ -702,13 +715,15 @@ class TrioTestCase(unittest.TestCase):
                 async def call():
                     results.append(await client.acquire_token_for_client(resource="R"))
                 nursery.start_soon(call)
-                await trio.sleep(0.02)
+                nursery.start_soon(call)
+                await trio.sleep(0.05)
                 http.gate.set()
 
         trio.run(main)
         thread.join(10)
-        self.assertEqual(1, http.token_requests)
-        self.assertEqual(["AT1", "AT1"], [r["access_token"] for r in results])
+        self.assertEqual(3, len(results))
+        self.assertTrue(all(r.get("access_token") for r in results))
+        self.assertEqual(2, http.token_requests, "Trio callers share one request")
         trio.run(client.close)
 
     def test_trio_is_detected_without_sniffio(self):

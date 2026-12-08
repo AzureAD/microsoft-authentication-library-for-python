@@ -27,12 +27,17 @@ On top of that, these wrappers add:
   abandons the caller's wait: a network call already running on a worker
   thread cannot be interrupted, so it runs to completion (bounded by the
   synchronous client's own timeouts) and still updates the token cache.
-* Event-loop independence. In-flight state uses thread-safe futures, so one
-  wrapper can be shared by event loops, asyncio or trio, in different threads.
+* Native async primitives. Coalescing and back-pressure use the running
+  library's own tasks and semaphores (asyncio or trio), and blocking work is
+  offloaded with ``loop.run_in_executor``. This state belongs to one event loop
+  (or trio run). A client can still be used from another loop, for example by
+  successive ``asyncio.run`` calls, but calls are only coalesced with other
+  calls on the same loop. Token-cache consistency does not depend on this: it
+  is provided by the synchronous clients' own locks.
 * Context propagation. ``contextvars`` (for example, tracing context) are
   copied from the caller that starts an acquisition into its worker.
 * Optional back-pressure. ``max_concurrency`` bounds how many calls occupy
-  worker threads at once; further calls wait in a FIFO queue.
+  worker threads at once; further calls wait their turn on a semaphore.
 
 Proactive refresh is owned by MSAL. When a cached token's ``refresh_on`` has
 passed, the next acquisition refreshes it; concurrent identical callers share
@@ -52,7 +57,6 @@ Usage::
         result = await client.acquire_token_for_client(resource="https://vault.azure.net")
 """
 import asyncio
-import collections
 import concurrent.futures
 import contextvars
 import functools
@@ -143,6 +147,7 @@ def _current_async_library():
 
 
 async def _await_in_trio(future):
+    """Wait in trio for a concurrent future completed by a worker thread."""
     import trio
     token = trio.lowlevel.current_trio_token()
     done = trio.Event()
@@ -150,12 +155,10 @@ async def _await_in_trio(future):
     def wake(_):
         try:
             token.run_sync_soon(done.set)
-        except trio.RunFinishedError:  # The caller's trio run already ended
+        except trio.RunFinishedError:  # The trio run already ended
             pass
 
     future.add_done_callback(wake)
-    # Cancellation abandons only this wait. The shared concurrent future, and
-    # therefore other callers and the running worker, are not affected.
     await done.wait()
     return future.result()
 
@@ -165,13 +168,176 @@ def _requests_fresh_token(kwargs):
     return bool(kwargs.get("claims_challenge") or kwargs.get("force_refresh"))
 
 
-class _AsyncRunner(object):
-    """Runs blocking callables on worker threads and coalesces identical calls.
+def _retrieve_outcome(task):
+    # Avoids "exception was never retrieved" when every awaiting caller is cancelled
+    if not task.cancelled():
+        task.exception()
 
-    Work is dispatched to the executor through a FIFO queue. With
-    ``max_concurrency``, at most that many calls occupy executor threads at
-    once; others wait in the queue without holding a thread. The queue uses
-    thread-safe futures, so it is shared by event loops in different threads.
+
+class _AsyncioScope(object):
+    """In-flight calls and the concurrency limit of one asyncio event loop.
+
+    It is only used from its own loop, so it needs no thread locks.
+    """
+
+    def __init__(self, runner):
+        self.loop = asyncio.get_running_loop()
+        self._runner = runner
+        self._limiter = asyncio.Semaphore(runner.limit) if runner.limit else None
+        self.inflight = {}
+        self.waiting = set()
+
+    def start(self, key, call):
+        task = self.loop.create_task(self._run(call))
+        task.add_done_callback(_retrieve_outcome)
+        if key is not None:
+            self.inflight[key] = task
+            task.add_done_callback(functools.partial(self._forget, key))
+        return task
+
+    def _forget(self, key, task):
+        if self.inflight.get(key) is task:
+            del self.inflight[key]
+
+    async def _run(self, call):
+        try:
+            if self._limiter is None:
+                return await self._execute(call)
+            task = asyncio.current_task()
+            self.waiting.add(task)
+            try:
+                await self._limiter.acquire()
+            finally:
+                self.waiting.discard(task)
+            try:
+                return await self._execute(call)
+            finally:
+                self._limiter.release()
+        except asyncio.CancelledError:
+            if self._runner.closed:  # Cancelled by close() before it started
+                raise _closed_error() from None
+            raise
+
+    async def _execute(self, call):
+        self._runner.check_open()
+        try:
+            future = self.loop.run_in_executor(self._runner.executor, call)
+        except RuntimeError:
+            self._runner.check_open()  # The owned executor was shut down by close()
+            raise
+        return await future
+
+    @staticmethod
+    async def wait(task):
+        # shield() keeps one caller's cancellation or timeout from cancelling
+        # the shared task that other callers await
+        return await asyncio.shield(task)
+
+    def fail_waiting(self):
+        def cancel():
+            for task in list(self.waiting):
+                task.cancel()
+        try:
+            self.loop.call_soon_threadsafe(cancel)
+        except RuntimeError:  # The loop is closed
+            pass
+
+
+class _TrioFlight(object):
+    def __init__(self, event):
+        self.done = event
+        self.result = None
+        self.error = None
+
+
+class _TrioScope(object):
+    """In-flight calls and the concurrency limit of one trio run.
+
+    Shared work runs in a trio system task, so cancelling the caller that
+    started it does not cancel it for the other callers.
+    """
+
+    def __init__(self, runner):
+        import trio
+        self._trio = trio
+        self.token = trio.lowlevel.current_trio_token()
+        self._runner = runner
+        self._limiter = trio.Semaphore(runner.limit) if runner.limit else None
+        self.inflight = {}
+        self.waiting = set()
+
+    def start(self, key, call):
+        flight = _TrioFlight(self._trio.Event())
+        if key is not None:
+            self.inflight[key] = flight
+        self._trio.lowlevel.spawn_system_task(self._run, key, call, flight)
+        return flight
+
+    async def _run(self, key, call, flight):
+        try:
+            flight.result = await self._invoke(call)
+        except Exception as error:
+            flight.error = error
+        except BaseException:  # The trio run is ending
+            flight.error = RuntimeError("The trio run ended before the call finished.")
+            raise
+        finally:
+            if key is not None and self.inflight.get(key) is flight:
+                del self.inflight[key]
+            flight.done.set()
+
+    async def _invoke(self, call):
+        if self._limiter is None:
+            return await self._execute(call)
+        with self._trio.CancelScope() as scope:
+            self.waiting.add(scope)
+            try:
+                await self._limiter.acquire()
+            finally:
+                self.waiting.discard(scope)
+        if scope.cancelled_caught:  # Cancelled by close() before it started
+            raise _closed_error()
+        try:
+            return await self._execute(call)
+        finally:
+            self._limiter.release()
+
+    async def _execute(self, call):
+        self._runner.check_open()
+        try:
+            future = self._runner.executor.submit(call)
+        except RuntimeError:
+            self._runner.check_open()
+            raise
+        try:
+            return await _await_in_trio(future)
+        except concurrent.futures.CancelledError:
+            raise _closed_error() from None  # Cancelled by close() before it started
+
+    @staticmethod
+    async def wait(flight):
+        # Cancellation abandons only this wait, not the shared system task
+        await flight.done.wait()
+        if flight.error is not None:
+            raise flight.error
+        return flight.result
+
+    def fail_waiting(self):
+        def cancel():
+            for scope in list(self.waiting):
+                scope.cancel()
+        try:
+            self.token.run_sync_soon(cancel)
+        except self._trio.RunFinishedError:
+            pass
+
+
+class _AsyncRunner(object):
+    """Runs blocking callables on an executor and coalesces identical calls.
+
+    In-flight calls and the ``max_concurrency`` semaphore belong to the event
+    loop (or trio run) that uses them. When the client is used from another
+    loop, it starts a new scope for that loop.
     """
 
     def __init__(self, executor=None, max_concurrency=None):
@@ -179,117 +345,58 @@ class _AsyncRunner(object):
                 isinstance(max_concurrency, bool) or not isinstance(max_concurrency, int)
                 or max_concurrency < 1):
             raise ValueError("max_concurrency must be None or a positive integer.")
-        self._executor = executor
         self._owns_executor = executor is None
-        self._limit = max_concurrency
-        self._lock = threading.Lock()
-        self._inflight = {}
-        self._queue = collections.deque()
-        self._active = 0
-        self._closed = False
+        self.executor = executor or concurrent.futures.ThreadPoolExecutor(
+            max_workers=max_concurrency, thread_name_prefix="msal-aio")
+        self.limit = max_concurrency
+        self.closed = False
+        self._scope = None
 
-    def _enqueue_locked(self, func, args, kwargs):
-        if self._closed:
+    def check_open(self):
+        if self.closed:
             raise _closed_error()
-        future = concurrent.futures.Future()
-        call = functools.partial(
-            contextvars.copy_context().run, functools.partial(func, *args, **kwargs))
-        self._queue.append((future, call))
-        return future
 
-    def _pump(self):
-        while True:
-            with self._lock:
-                if self._closed or not self._queue or (
-                        self._limit is not None and self._active >= self._limit):
-                    return
-                future, call = self._queue.popleft()
-                if not future.set_running_or_notify_cancel():
-                    continue
-                self._active += 1
-                if self._executor is None:
-                    self._executor = concurrent.futures.ThreadPoolExecutor(
-                        max_workers=self._limit, thread_name_prefix="msal-aio")
-                executor = self._executor
-            try:
-                worker = executor.submit(call)
-            except BaseException as error:  # For example, a caller-supplied executor was shut down
-                with self._lock:
-                    self._active -= 1
-                future.set_exception(error)
-                continue
-            worker.add_done_callback(functools.partial(self._settle, future))
-
-    def _settle(self, future, worker):
-        with self._lock:
-            self._active -= 1
-        if worker.cancelled():  # Cancelled by close() before it started
-            future.set_exception(_closed_error())
-        elif worker.exception() is not None:
-            future.set_exception(worker.exception())
-        else:
-            future.set_result(worker.result())
-        self._pump()
+    def _current_scope(self):
+        scope = self._scope
+        if _current_async_library() == "trio":
+            import trio
+            if not (isinstance(scope, _TrioScope)
+                    and scope.token is trio.lowlevel.current_trio_token()):
+                scope = self._scope = _TrioScope(self)
+        elif not (isinstance(scope, _AsyncioScope)
+                  and scope.loop is asyncio.get_running_loop()):
+            scope = self._scope = _AsyncioScope(self)
+        return scope
 
     async def run(self, func, *args, **kwargs):
-        with self._lock:
-            future = self._enqueue_locked(func, args, kwargs)
-        self._pump()
-        return await self._await(future)
+        return await self.run_once(None, func, *args, **kwargs)
 
     async def run_once(self, key, func, *args, **kwargs):
-        """Join an identical in-flight call, or start one.
+        """Join an identical in-flight call on this event loop, or start one.
 
         ``key`` must be hashable; pass None to disable coalescing.
         """
-        if key is None:
-            return await self.run(func, *args, **kwargs)
-        with self._lock:
-            future = self._inflight.get(key)
-            started = future is None
-            if started:
-                future = self._enqueue_locked(func, args, kwargs)
-                self._inflight[key] = future
-        if started:  # Registered outside the lock; close() may already have settled it
-            future.add_done_callback(functools.partial(self._forget, key))
-            self._pump()
-        result = await self._await(future)
+        self.check_open()
+        scope = self._current_scope()
+        flight = scope.inflight.get(key) if key is not None else None
+        if flight is None:
+            flight = scope.start(key, functools.partial(
+                contextvars.copy_context().run, functools.partial(func, *args, **kwargs)))
+        result = await scope.wait(flight)
         # Each caller gets its own top-level dict, so one consumer mutating its
         # result cannot affect another caller sharing the same acquisition.
         # Nested objects, such as a binding_certificate, are shared.
         return dict(result) if isinstance(result, dict) else result
 
-    def _forget(self, key, future):
-        with self._lock:
-            if self._inflight.get(key) is future:
-                del self._inflight[key]
-
-    @staticmethod
-    async def _await(future):
-        if _current_async_library() == "trio":
-            return await _await_in_trio(future)
-        wrapped = asyncio.wrap_future(future)
-        # Retrieve the outcome even if every awaiting caller is cancelled,
-        # to avoid "exception was never retrieved" warnings.
-        wrapped.add_done_callback(
-            lambda f: f.cancelled() or f.exception())
-        # shield() keeps one caller's cancellation or timeout from
-        # cancelling the shared future that other callers await.
-        return await asyncio.shield(wrapped)
-
     def close(self):
-        with self._lock:
-            if self._closed:
-                return
-            self._closed = True
-            queued = [future for future, _ in self._queue]
-            self._queue.clear()
-            executor, self._executor = self._executor, None
-        for future in queued:
-            future.set_exception(_closed_error())
-        if executor is not None and self._owns_executor:
-            # Queued work is cancelled; running workers finish in the background
-            executor.shutdown(wait=False, cancel_futures=True)
+        if self.closed:
+            return
+        self.closed = True
+        if self._scope is not None:
+            self._scope.fail_waiting()
+        if self._owns_executor:
+            # Work queued in the executor is cancelled; running workers finish
+            self.executor.shutdown(wait=False, cancel_futures=True)
 
 
 class _AsyncClientBase(object):
@@ -322,10 +429,11 @@ class ManagedIdentityClient(_AsyncClientBase):
       work. By default, the client owns a thread pool, which :meth:`close`
       shuts down. A caller-supplied executor is never shut down.
     * ``max_concurrency``: the maximum number of calls this client runs on
-      executor threads at once. Further calls wait in a FIFO queue without
-      holding a thread. By default, there is no client-side limit, so an owned
-      pool uses the :class:`concurrent.futures.ThreadPoolExecutor` default
-      size and a caller-supplied executor applies its own limit.
+      executor threads at once. Further calls wait on an asyncio or trio
+      semaphore without holding a thread. An owned pool is also sized to this
+      limit. By default, there is no client-side limit, so an owned pool uses
+      the :class:`concurrent.futures.ThreadPoolExecutor` default size and a
+      caller-supplied executor applies its own limit.
 
     ``http_client`` and ``token_cache`` are synchronous objects shared with the
     worker threads, and they must be thread-safe. :class:`msal.TokenCache` is
