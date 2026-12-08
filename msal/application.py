@@ -1,3 +1,4 @@
+import base64
 import functools
 import json
 import time
@@ -49,20 +50,56 @@ def _init_broker(enable_pii_log):  # Make it a function to allow mocking
     if enable_pii_log:
         broker._enable_pii_log()
 
+def _certificate_pem_blocks(content):
+    # Returns the base64 bodies of PEM CERTIFICATE blocks, in input order.
+    # Other labels (e.g. PRIVATE KEY or CERTIFICATE REQUEST) are not delimiters.
+    # Raises ValueError for an unmatched, nested or truncated CERTIFICATE delimiter,
+    # including one whose surrounding dashes are incomplete.
+    bodies, body_start = [], None
+    for delimiter in re.finditer(
+            # At most 5 dashes on each side, so adjacent delimiters stay separate
+            r'(-{0,5})(?<![A-Za-z0-9])(BEGIN|END) CERTIFICATE(?![ \t]*\w)(-{0,5})',
+            content, re.I):
+        leading, kind, trailing = delimiter.groups()
+        if not leading and not trailing:  # Plain text, not a PEM boundary line
+            continue
+        if len(leading) != 5 or len(trailing) != 5:
+            raise ValueError()
+        if kind.upper() == "BEGIN" and body_start is None:
+            body_start = delimiter.end()
+        elif kind.upper() == "END" and body_start is not None:
+            bodies.append(content[body_start:delimiter.start()])
+            body_start = None
+        else:  # A BEGIN inside a block, or an END outside of any block
+            raise ValueError()
+    if body_start is not None:  # A BEGIN without its END
+        raise ValueError()
+    return bodies
+
+
 def extract_certs(public_cert_content):
     # Parses raw public certificate file contents and returns a list of strings
     # Usage: headers = {"x5c": extract_certs(open("my_cert.pem").read())}
-    public_certificates = re.findall(
-        r'-----BEGIN CERTIFICATE-----(?P<cert_value>[^-]+)-----END CERTIFICATE-----',
-        public_cert_content, re.I)
-    if public_certificates:
-        return [cert.strip() for cert in public_certificates]
-    # The public cert tags are not found in the input,
-    # let's make best effort to exclude a private key pem file.
-    if "PRIVATE KEY" in public_cert_content:
+    from cryptography import x509
+    from cryptography.hazmat.backends import default_backend
+    from cryptography.hazmat.primitives import serialization
+
+    certificates = []
+    try:
+        public_certificates = _certificate_pem_blocks(public_cert_content)
+        for value in public_certificates or [public_cert_content]:
+            der = base64.b64decode("".join(value.split()), validate=True)
+            cert = x509.load_der_x509_certificate(der, default_backend())
+            certificate_der = cert.public_bytes(serialization.Encoding.DER)
+            # Some parsers accept trailing data after the certificate.
+            if certificate_der != der:
+                raise ValueError()
+            certificates.append(base64.b64encode(certificate_der).decode("ascii"))
+    except (ValueError, x509.InvalidVersion):  # InvalidVersion is not a ValueError
         raise ValueError(
-            "We expect your public key but detect a private key instead")
-    return [public_cert_content.strip()]
+            "Invalid public certificate. Provide PEM certificates or a "
+            "base64-encoded DER certificate.") from None
+    return certificates
 
 
 def _merge_claims_challenge_and_capabilities(capabilities, claims_challenge):
@@ -438,6 +475,12 @@ class ClientApplication(object):
 
                 ``public_certificate`` (optional) is public key certificate
                 which will be sent through 'x5c' JWT header.
+                With a manual thumbprint, PEM certificate chains or tagless
+                base64-encoded DER certificates are accepted. These encodings
+                are validated before constructing 'x5c'; malformed data,
+                including an unmatched or truncated certificate delimiter,
+                raises ``ValueError``. PEM chains retain their order, and other
+                labeled PEM blocks are not included in 'x5c'.
                 For an EC private key, ``public_certificate`` is required even
                 when ``thumbprint`` is supplied; the SHA-256 thumbprint is
                 calculated from its leaf certificate. The key and leaf must
