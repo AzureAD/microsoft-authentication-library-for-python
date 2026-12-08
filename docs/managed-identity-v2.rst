@@ -70,6 +70,28 @@ It is not an aiohttp integration. Cancellation stops waiting, not the native
 transaction: worker slots, buffers, the exact binding and cleanup ownership
 remain held until native work exits. Sessions stay on one event loop.
 
+``msal.aio.ManagedIdentityClient`` accepts the same flags and returns the same
+``binding_certificate``, so its ``open_async_session()`` serves asyncio
+callers (the session is asyncio-only; token acquisition also works under trio).
+Identical concurrent calls share one acquisition and one binding;
+``force_refresh`` and ``claims_challenge`` calls never share. Cancelling an
+awaiting caller only abandons its wait: a network call already running in a
+worker completes and updates the cache. A pending explicit
+acquisition holds the process-wide per-policy lock and one worker thread for
+its whole budget, so set ``max_concurrency`` or supply a dedicated ``executor``
+when issuing many distinct calls. An azure-core async pipeline can adapt
+``open_async_session()`` in its own ``AsyncHttpTransport``; MSAL does not depend
+on azure-core.
+
+MSAL owns proactive refresh for v2 tokens, as for v1: tokens lasting two hours
+or more get ``refresh_on`` at half their lifetime. Once ``refresh_on`` passes,
+the next call refreshes under the per-policy lock, so concurrent callers cause
+one refresh. If that refresh fails for any reason other than certificate
+rejection, the still-valid cached token is returned and refresh attempts for
+that policy and resource pause for 60 seconds. A token within five minutes of
+expiry, or one bound to a rejected certificate, is never returned as a fallback.
+Refresh runs in the call that observes it, not in the background.
+
 ``client.get_managed_identity_capabilities(timeout=seconds)`` returns a dict
 with ``source``, ``error_reason``, ``max_supported_binding_strength`` and
 ``is_mtls_pop_supported_by_host``. The default total budget is 90 seconds;

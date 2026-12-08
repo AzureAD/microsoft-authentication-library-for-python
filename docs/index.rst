@@ -332,3 +332,21 @@ Rollback by removing the argument is valid only when the consumer can satisfy
 the legacy Requests-session contract. Downgrades must update consumer code
 and dependency requirements together; an unopened arbitrary transport is not
 a legacy Service Fabric fallback.
+
+Asyncio and Trio
+================
+
+The opt-in ``msal.aio`` module provides awaitable counterparts of
+:class:`msal.ManagedIdentityClient` and :class:`msal.ConfidentialClientApplication`.
+Importing ``msal`` does not import it, and the synchronous API is unchanged.
+It works under asyncio or trio (detected at call time; neither trio nor sniffio
+is required). Cancelling a caller does not stop a network call already running
+in its worker thread.
+
+.. automodule:: msal.aio
+
+.. autoclass:: msal.aio.ManagedIdentityClient
+   :members:
+
+.. autoclass:: msal.aio.ConfidentialClientApplication
+   :members:
