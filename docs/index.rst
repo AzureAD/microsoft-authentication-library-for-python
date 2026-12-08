@@ -114,6 +114,39 @@ ConfidentialClientApplication
 .. autoclass:: msal.ConfidentialClientApplication
    :members:
 
+Application certificates with ECDSA
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Register the **leaf certificate** in your application registration and use
+the existing certificate credential form; no algorithm selector is needed::
+
+    import msal
+
+    app = msal.ConfidentialClientApplication(
+        client_id,
+        authority="https://login.microsoftonline.com/" + tenant_id,
+        client_credential={"private_key_pfx_path": pfx_path,
+                           "passphrase": pfx_passphrase})
+    result = app.acquire_token_for_client(
+        scopes=["https://graph.microsoft.com/.default"])
+
+Alternatively use ``{"private_key": pem_key, "public_certificate": pem_cert}``
+with an optional ``passphrase`` for encrypted keys. The EC leaf must match
+the signing key and use a named P-256, P-384, or P-521 curve. The library
+chooses ES256, ES384, or ES512 and derives ``x5t#S256`` from the leaf; a
+SHA-1 ``thumbprint`` by itself cannot identify an EC certificate. Set
+``public_certificate`` to ``True`` with PFX to opt in to sending ``x5c``;
+it is **not** sent by default. A PEM certificate chain may be supplied
+instead, with the matching leaf first. RSA credentials retain their existing
+PS256/RS256 behavior.
+
+The optional live test ``tests.test_ec_certificate_live`` needs a registered
+P-256 certificate and environment variables ``MSAL_EC_CLIENT_ID``,
+``MSAL_EC_TENANT_ID``, ``MSAL_EC_PFX_PATH``, optionally
+``MSAL_EC_PFX_PASSPHRASE`` and ``MSAL_EC_SCOPE``. It skips only when all
+registration variables are absent; partial configuration or authentication
+failures fail the test. Never check the PFX or passphrase into source control.
+
 
 TokenCache
 ----------
@@ -320,6 +353,11 @@ Omitting ``service_fabric_http_options`` or passing top-level ``None`` preserves
 the legacy Service Fabric contract: a Requests session with an HTTPAdapter
 or subclass is required, and its settings are inherited by MSAL's pinned
 transport (not its custom sending behavior). ``None`` does **not** mean ``{}``.
+As security exceptions to inherited settings, environment-derived proxies and
+other environment settings are ignored, and token requests never follow
+redirects. Explicit session proxies remain supported with proxy validation;
+HTTPS proxies must pass certificate-chain and hostname validation against
+Requests' default CA bundle independently of the endpoint thumbprint.
 Other providers, token protocol, token cache, and HTTP cache behavior are
 unchanged.
 

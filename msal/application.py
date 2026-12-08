@@ -50,6 +50,26 @@ def _init_broker(enable_pii_log):  # Make it a function to allow mocking
     if enable_pii_log:
         broker._enable_pii_log()
 
+def _certificate_pem_blocks(content):
+    # Returns the base64 bodies of PEM CERTIFICATE blocks, in input order.
+    # Other labels (e.g. PRIVATE KEY or CERTIFICATE REQUEST) are not delimiters.
+    # Raises ValueError for an unmatched, nested or truncated CERTIFICATE delimiter.
+    bodies, body_start = [], None
+    for delimiter in re.finditer(
+            r'-----(BEGIN|END) CERTIFICATE-----', content, re.I):
+        is_begin = delimiter.group(1).upper() == "BEGIN"
+        if is_begin and body_start is None:
+            body_start = delimiter.end()
+        elif not is_begin and body_start is not None:
+            bodies.append(content[body_start:delimiter.start()])
+            body_start = None
+        else:  # A BEGIN inside a block, or an END outside of any block
+            raise ValueError()
+    if body_start is not None:  # A BEGIN without its END
+        raise ValueError()
+    return bodies
+
+
 def extract_certs(public_cert_content):
     # Parses raw public certificate file contents and returns a list of strings
     # Usage: headers = {"x5c": extract_certs(open("my_cert.pem").read())}
@@ -57,11 +77,9 @@ def extract_certs(public_cert_content):
     from cryptography.hazmat.backends import default_backend
     from cryptography.hazmat.primitives import serialization
 
-    public_certificates = re.findall(
-        r'-----BEGIN CERTIFICATE-----(?P<cert_value>.*?)-----END CERTIFICATE-----',
-        public_cert_content, re.I | re.S)
     certificates = []
     try:
+        public_certificates = _certificate_pem_blocks(public_cert_content)
         for value in public_certificates or [public_cert_content]:
             der = base64.b64decode("".join(value.split()), validate=True)
             cert = x509.load_der_x509_certificate(der, default_backend())
@@ -70,7 +88,7 @@ def extract_certs(public_cert_content):
             if certificate_der != der:
                 raise ValueError()
             certificates.append(base64.b64encode(certificate_der).decode("ascii"))
-    except ValueError:
+    except (ValueError, x509.InvalidVersion):  # InvalidVersion is not a ValueError
         raise ValueError(
             "Invalid public certificate. Provide PEM certificates or a "
             "base64-encoded DER certificate.") from None
@@ -139,14 +157,21 @@ def _extract_cert_and_thumbprints(cert):
 def _parse_pfx(pfx_path, passphrase_bytes):
     # Cert concepts https://security.stackexchange.com/a/226758/125264
     from cryptography.hazmat.primitives.serialization import pkcs12
+    from cryptography.hazmat.backends import default_backend
     with open(pfx_path, 'rb') as f:
         private_key, cert, _ = pkcs12.load_key_and_certificates(  # cryptography 2.5+
             # https://cryptography.io/en/latest/hazmat/primitives/asymmetric/serialization/#cryptography.hazmat.primitives.serialization.pkcs12.load_key_and_certificates
-            f.read(), passphrase_bytes)
+            f.read(), passphrase_bytes, backend=default_backend())
     if not (private_key and cert):
         raise ValueError("Your PFX file shall contain both private key and cert")
     sha256_thumbprint, sha1_thumbprint, x5c = _extract_cert_and_thumbprints(cert)
-    return private_key, sha256_thumbprint, sha1_thumbprint, x5c
+    return private_key, sha256_thumbprint, sha1_thumbprint, x5c, cert
+
+
+def _load_pem_certificate(pem):
+    from cryptography import x509
+    from cryptography.hazmat.backends import default_backend
+    return x509.load_pem_x509_certificate(_str2bytes(pem), backend=default_backend())
 
 
 def _load_private_key_from_pem_str(private_key_pem_str, passphrase_bytes):
@@ -157,6 +182,80 @@ def _load_private_key_from_pem_str(private_key_pem_str, passphrase_bytes):
         passphrase_bytes,
         backend=default_backend(),  # It was a required param until 2020
         )
+
+def _der_value(data, offset, expected_tag):
+    if offset + 2 > len(data) or data[offset] != expected_tag:
+        raise ValueError("Malformed EC certificate public key parameters")
+    first_length = data[offset + 1]
+    offset += 2
+    if first_length & 0x80:
+        length_bytes = first_length & 0x7f
+        if not 1 <= length_bytes <= 4 or offset + length_bytes > len(data):
+            raise ValueError("Malformed EC certificate public key parameters")
+        length = int.from_bytes(data[offset:offset + length_bytes], "big")
+        offset += length_bytes
+    else:
+        length = first_length
+    if offset + length > len(data):
+        raise ValueError("Malformed EC certificate public key parameters")
+    return data[offset:offset + length], offset + length
+
+
+def _ec_named_curve_parameters(cert, algorithm):
+    tbs, _ = _der_value(cert.tbs_certificate_bytes, 0, 0x30)
+    position = 0
+    if tbs[0] == 0xa0:  # Optional X.509 version
+        _, position = _der_value(tbs, position, 0xa0)
+    for tag in (0x02, 0x30, 0x30, 0x30, 0x30):
+        _, position = _der_value(tbs, position, tag)
+    spki, _ = _der_value(tbs, position, 0x30)
+    identifier, _ = _der_value(spki, 0, 0x30)
+    key_type, position = _der_value(identifier, 0, 0x06)
+    curves = {
+        "ES256": bytes.fromhex("06082a8648ce3d030107"),
+        "ES384": bytes.fromhex("06052b81040022"),
+        "ES512": bytes.fromhex("06052b81040023"),
+    }
+    if (key_type != bytes.fromhex("2a8648ce3d0201")
+            or identifier[position:] != curves[algorithm]):
+        raise ValueError("EC certificate must use a supported named curve")
+
+
+def _ec_assertion_algorithm(private_key, cert):
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509 import ExtensionNotFound
+    from cryptography.x509.oid import ExtensionOID
+
+    algorithms = {"secp256r1": "ES256", "secp384r1": "ES384",
+                  "secp521r1": "ES512"}
+    algorithm = algorithms.get(private_key.curve.name)
+    if not algorithm:
+        raise ValueError("Unsupported EC certificate curve: use P-256, P-384, or P-521")
+    if cert is None:
+        raise ValueError(
+            "EC private keys require a matching public_certificate or "
+            "private_key_pfx_path; a SHA-1 thumbprint alone is insufficient")
+    try:
+        public_key = cert.public_key()
+    except (ValueError, NotImplementedError) as exc:
+        raise ValueError("EC certificate must use a supported named curve") from exc
+    if not isinstance(public_key, ec.EllipticCurvePublicKey):
+        raise ValueError("EC private key requires an EC leaf certificate")
+    if public_key.curve.name != private_key.curve.name:
+        raise ValueError("EC private key and leaf certificate use different curves")
+    _ec_named_curve_parameters(cert, algorithm)
+    if public_key.public_numbers() != private_key.public_key().public_numbers():
+        raise ValueError("EC private key does not match leaf certificate")
+    try:
+        usage = cert.extensions.get_extension_for_oid(ExtensionOID.KEY_USAGE).value
+    except ExtensionNotFound:
+        pass
+    else:
+        if (usage.key_agreement
+                and not (usage.digital_signature or usage.content_commitment)):
+            raise ValueError(
+                "EC leaf certificate cannot be restricted to key agreement")
+    return algorithm
 
 
 def _pii_less_home_account_id(home_account_id):
@@ -343,9 +442,9 @@ class ClientApplication(object):
 
             .. admonition:: Support using a certificate in X.509 (.pem) format
 
-                Deprecated because it uses SHA-1 thumbprint,
-                unless you are still using ADFS which supports SHA-1 thumbprint only.
-                Please use the .pfx option documented later in this page.
+                A manually supplied ``thumbprint`` uses legacy SHA-1 for RSA
+                (including ADFS). Prefer a certificate without a manual
+                thumbprint, or the .pfx option documented later in this page.
 
                 Feed in a dict in this form::
 
@@ -371,9 +470,17 @@ class ClientApplication(object):
                 which will be sent through 'x5c' JWT header.
                 With a manual thumbprint, PEM certificate chains or tagless
                 base64-encoded DER certificates are accepted. These encodings
-                are validated before constructing 'x5c'; malformed data raises
-                ``ValueError``. PEM chains retain their order, and other
+                are validated before constructing 'x5c'; malformed data,
+                including an unmatched or truncated certificate delimiter,
+                raises ``ValueError``. PEM chains retain their order, and other
                 labeled PEM blocks are not included in 'x5c'.
+                For an EC private key, ``public_certificate`` is required even
+                when ``thumbprint`` is supplied; the SHA-256 thumbprint is
+                calculated from its leaf certificate. The key and leaf must
+                match, and a KeyUsage extension restricted to key agreement
+                without digitalSignature or contentCommitment is rejected.
+                Only named P-256, P-384, and P-521 curves are supported
+                (ES256, ES384, and ES512 respectively). Other curves are rejected.
                 This is useful when you use `Subject Name/Issuer Authentication
                 <https://github.com/AzureAD/microsoft-authentication-library-for-python/issues/60>`_
                 which is an approach to allow easier certificate rotation.
@@ -439,7 +546,9 @@ class ClientApplication(object):
 
             .. admonition:: Supporting reading client certificates from PFX files
 
-                This usage will automatically use SHA-256 thumbprint of the certificate.
+                This usage will automatically use the SHA-256 thumbprint of
+                the leaf certificate, including for EC keys. It does not
+                automatically send an ``x5c`` header.
 
                 *Added in version 1.29.0*:
                 Feed in a dictionary containing the path to a PFX file::
@@ -459,6 +568,9 @@ class ClientApplication(object):
                 is an approach to allow easier certificate rotation.
                 If your .pfx file contains both the private key and public cert,
                 you can opt in for Subject Name/Issuer Auth by setting "public_certificate" to ``True``.
+                You may also supply the matching PEM certificate (and optional
+                chain) as ``public_certificate``. For EC keys its first leaf
+                certificate must be identical to the PFX leaf.
 
         :type client_credential: Union[dict, str, None]
 
@@ -691,6 +803,21 @@ class ClientApplication(object):
             the format ``https://contoso.com/tenant``.
             MSAL will append ".well-known/openid-configuration" to the authority
             and retrieve the OIDC metadata from there, to figure out the endpoints.
+
+            Issuer validation raises ``ValueError`` before using the advertised
+            endpoints when the issuer does not match an accepted pattern.
+            Exact known Microsoft issuer hosts remain accepted for custom
+            authorities. Regional issuer hosts are accepted only when the
+            configured authority host is an exact built-in Microsoft host
+            (case-insensitive, ignoring one optional final DNS root dot for
+            this eligibility check only). Any single nonempty regional label is still
+            accepted for those authorities; there is no region allowlist.
+            Custom authorities no longer accept regional prefixes on Microsoft
+            hosts or on their own host. Same-host matching and existing
+            B2C/CIAM issuer mappings for non-Microsoft authorities are preserved,
+            but Microsoft authorities cannot use the B2C/CIAM fallback.
+            Rejected discovery metadata is removed from MSAL's HTTP cache so a
+            later valid response can succeed.
 
             Note: Broker will NOT be used for OIDC authority.
         """
@@ -953,36 +1080,47 @@ The reserved list: {}""".format(list(scope_set), list(reserved_scope)))
             else:
                 headers = {}
                 sha1_thumbprint = sha256_thumbprint = None
+                from cryptography.hazmat.primitives.asymmetric import ec, rsa
                 passphrase_bytes = _str2bytes(
                     client_credential["passphrase"]
                     ) if client_credential.get("passphrase") else None
                 if client_credential.get("private_key_pfx_path"):
-                    private_key, sha256_thumbprint, sha1_thumbprint, x5c = _parse_pfx(
+                    private_key, sha256_thumbprint, sha1_thumbprint, x5c, cert = _parse_pfx(
                         client_credential["private_key_pfx_path"],
                         passphrase_bytes)
                     if client_credential.get("public_certificate") is True and x5c:
                         headers["x5c"] = x5c
-                elif client_credential.get("private_key"):  # PEM blob
-                    private_key = (  # handles both encrypted and unencrypted
-                        _load_private_key_from_pem_str(
-                            client_credential['private_key'], passphrase_bytes)
-                        if passphrase_bytes
-                        else client_credential['private_key']
-                    )
+                elif client_credential.get("private_key"):
+                    private_key = client_credential["private_key"]
+                    if isinstance(private_key, (str, bytes)):
+                        loaded_key = _load_private_key_from_pem_str(
+                            private_key, passphrase_bytes)
+                        # Leave unsupported unencrypted key types to PyJWT's PEM validation.
+                        if passphrase_bytes or isinstance(
+                                loaded_key, (ec.EllipticCurvePrivateKey, rsa.RSAPrivateKey)):
+                            private_key = loaded_key
+                    cert = None
+                    ec_key = isinstance(private_key, ec.EllipticCurvePrivateKey)
+                    if ec_key:
+                        if not isinstance(client_credential.get("public_certificate"), str):
+                            raise ValueError(
+                                "EC private keys require a matching public_certificate "
+                                "or private_key_pfx_path; a SHA-1 thumbprint alone is insufficient")
+                        cert = _load_pem_certificate(client_credential["public_certificate"])
+                        sha256_thumbprint, sha1_thumbprint, _ = (
+                            _extract_cert_and_thumbprints(cert))
 
-                    # Determine thumbprints based on what's provided
-                    if client_credential.get("thumbprint"):
+                    if not ec_key and client_credential.get("thumbprint"):
                         # User provided a thumbprint - use it as SHA-1 (legacy/manual approach)
                         sha1_thumbprint = client_credential["thumbprint"]
                         sha256_thumbprint = None
-                    elif isinstance(client_credential.get('public_certificate'), str):
+                    elif not ec_key and isinstance(
+                            client_credential.get('public_certificate'), str):
                         # No thumbprint provided, but we have a certificate to calculate thumbprints
-                        from cryptography import x509
-                        cert = x509.load_pem_x509_certificate(
-                            _str2bytes(client_credential['public_certificate']))
+                        cert = _load_pem_certificate(client_credential["public_certificate"])
                         sha256_thumbprint, sha1_thumbprint, headers["x5c"] = (
                             _extract_cert_and_thumbprints(cert))
-                    else:
+                    elif not ec_key:
                         raise ValueError(
                             "You must provide either 'thumbprint' or 'public_certificate' "
                             "from which the thumbprint can be calculated.")
@@ -993,8 +1131,20 @@ The reserved list: {}""".format(list(scope_set), list(reserved_scope)))
                 if ("x5c" not in headers  # So the .pfx file contains no certificate
                     and isinstance(client_credential.get('public_certificate'), str)
                 ):  # Then we treat the public_certificate value as PEM content
+                    if (client_credential.get("private_key_pfx_path")
+                            and isinstance(private_key, ec.EllipticCurvePrivateKey)):
+                        from cryptography.hazmat.primitives import serialization
+                        supplied_leaf = _load_pem_certificate(client_credential["public_certificate"])
+                        if (supplied_leaf.public_bytes(serialization.Encoding.DER)
+                                != cert.public_bytes(serialization.Encoding.DER)):
+                            raise ValueError("public_certificate does not match PFX leaf certificate")
                     headers["x5c"] = extract_certs(client_credential['public_certificate'])
-                if sha256_thumbprint and not authority.is_adfs:
+                if isinstance(private_key, ec.EllipticCurvePrivateKey):
+                    assertion_params = {
+                        "algorithm": _ec_assertion_algorithm(private_key, cert),
+                        "sha256_thumbprint": sha256_thumbprint,
+                    }
+                elif sha256_thumbprint and not authority.is_adfs:
                     assertion_params = {
                         "algorithm": "PS256", "sha256_thumbprint": sha256_thumbprint,
                     }

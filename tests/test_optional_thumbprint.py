@@ -3,8 +3,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 from cryptography import x509
-from cryptography.hazmat.primitives import serialization
 from msal.application import ConfidentialClientApplication
+from cryptography.hazmat.backends import default_backend
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives import serialization
 
 
 @patch('msal.application.Authority')
@@ -14,10 +16,10 @@ class TestClientCredentialWithOptionalThumbprint(unittest.TestCase):
     """Test that thumbprint is optional when public_certificate is provided"""
 
     # Assertion signing is mocked; certificate parsing uses a real fixture.
-    test_private_key = """-----BEGIN PRIVATE KEY-----
-MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj
-MzEfYyjiWA4R4/M2bS1+fWIcPm15j7uo6xKvRr4PNx5bKMDFqMdW6/xfqFWX0nZK
------END PRIVATE KEY-----"""
+    test_private_key = rsa.generate_private_key(
+        public_exponent=65537, key_size=2048, backend=default_backend()).private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption()).decode()
 
     test_certificate = x509.load_pem_x509_certificate(
         Path(__file__).with_name("certificate-with-password.pem").read_bytes()

@@ -104,6 +104,54 @@ class TestHelperExtractCerts(unittest.TestCase):  # It is used by SNI scenario
             extract_certs("-----BEGIN PUBLIC KEY-----\n{}\n"
                 "-----END PUBLIC KEY-----".format(self.encoded[0]))
 
+    def test_reject_unmatched_or_truncated_certificate_delimiters(self):
+        begin, end = "-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----"
+        valid, encoded = self.pem[0], self.encoded[1]
+        invalid_contents = {
+            "truncated trailing block": valid + "\n" + begin + "\ninvalid",
+            "bare trailing begin": valid + "\n" + begin,
+            "bare trailing end": valid + "\n" + end,
+            "leading unmatched end": end + "\n" + valid,
+            "leading truncated block": begin + "\ninvalid\n" + valid,
+            "nested begin": begin + "\n" + valid + end,
+            "unmatched end between certificates":
+                valid + end + "\n" + self.pem[1],
+            "trailing begin closed by another label": "{}\n{}\n{}\n"
+                "-----END PUBLIC KEY-----".format(valid, begin, encoded),
+            "leading end closing another label": "-----BEGIN PUBLIC KEY-----\n"
+                "{}\n{}\n{}".format(encoded, end, valid),
+            "lowercase trailing begin": valid + "\n" + begin.lower() + "\n" + encoded,
+        }
+        for name, content in invalid_contents.items():
+            with self.subTest(name):
+                with self.assertRaisesRegex(ValueError, "certificate"):
+                    extract_certs(content)
+
+    def test_other_labeled_blocks_do_not_count_as_certificate_delimiters(self):
+        combined = (
+            "-----BEGIN CERTIFICATE REQUEST-----\ninvalid\n"
+            "-----END CERTIFICATE REQUEST-----\n" + self.pem[0] +
+            "-----BEGIN TRUSTED CERTIFICATE-----\ninvalid\n"
+            "-----END TRUSTED CERTIFICATE-----\n" + self.pem[1])
+        self.assertEqual(self.encoded, extract_certs(combined))
+
+    def test_reject_certificate_with_invalid_encoded_version(self):
+        der = bytearray(self.der[0])
+        version_v3 = bytes([0xa0, 0x03, 0x02, 0x01, 0x02])  # [0] EXPLICIT INTEGER 2
+        index = bytes(der).find(version_v3)
+        self.assertNotEqual(-1, index)
+        der[index + len(version_v3) - 1] = 3  # Not a defined X.509 version
+        with self.assertRaises(x509.InvalidVersion):  # Guard the fixture itself
+            x509.load_der_x509_certificate(bytes(der))
+        encoded = base64.b64encode(bytes(der)).decode("ascii")
+        for content in (
+                encoded,
+                "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----".format(
+                    encoded)):
+            with self.subTest(content=content):
+                with self.assertRaisesRegex(ValueError, "certificate"):
+                    extract_certs(content)
+
     def test_reject_trailing_der_when_parser_accepts_it(self):
         value = base64.b64encode(
             self.der[0] + b"trailing bytes").decode("ascii")
