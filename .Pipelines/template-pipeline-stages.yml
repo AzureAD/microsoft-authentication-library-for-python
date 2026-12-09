@@ -107,21 +107,12 @@ stages:
       inputs:
         versionSpec: '$(python.version)'
 
-    - task: PipAuthenticate@1
-      displayName: 'Authenticate pip to internal feed'
-      inputs:
-        artifactFeeds: 'IDDP/IDDP'
-        onlyAddExtraIndex: false
-
-    # TEMP DEBUG: remove once the feed works
-    - bash: |
-        echo "Project: $(System.TeamProject)"
-        for pkg in alembic setuptools; do
-          echo "=== $pkg ==="
-          pip download "$pkg" --no-deps -d /tmp/dbg -v 2>&1 | grep -Ei "http|40[0-9]|error|index|saved" | sed -E 's#//[^@/]+@#//***@#' || true
-        done
-      displayName: 'DEBUG feed access'
-      continueOnError: true
+    - ${{ if eq(parameters.runPublish, true) }}:
+      - task: PipAuthenticate@1
+        displayName: 'Authenticate pip to internal feed'
+        inputs:
+          artifactFeeds: 'IDDP/IDDP'
+          onlyAddExtraIndex: false
 
     - bash: |
         set -euo pipefail

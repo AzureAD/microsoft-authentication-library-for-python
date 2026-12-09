@@ -104,12 +104,6 @@ extends:
             versionSpec: '3.9'
           displayName: 'Set up Python 3.9'
 
-        - task: PipAuthenticate@1
-          displayName: 'Authenticate pip to internal feed'
-          inputs:
-            artifactFeeds: 'IDDP/IDDP'
-            onlyAddExtraIndex: false
-
         - script: |
             python -m pip install --upgrade pip
             pip install pytest -r requirements.txt
