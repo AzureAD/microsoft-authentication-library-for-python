@@ -138,6 +138,12 @@ extends:
             versionSpec: '3.12'
           displayName: 'Use Python 3.12'
 
+        - task: PipAuthenticate@1
+          displayName: 'Authenticate pip to internal feed'
+          inputs:
+            artifactFeeds: 'IDDP/IDDP'
+            onlyAddExtraIndex: false
+
         - script: |
             python -m pip install --upgrade pip twine
           displayName: 'Install twine'
