@@ -19,6 +19,24 @@ def _encode_thumbprint(thumbprint, unpadded=False):
     encoded = base64.urlsafe_b64encode(binascii.a2b_hex(thumbprint)).decode()
     return encoded.rstrip("=") if unpadded else encoded
 
+
+def _encode_mldsa(payload, key, algorithm, headers):
+    import json
+    import jwt
+    from jwt.utils import base64url_decode, base64url_encode
+
+    # PyJWT has no ML-DSA algorithm. Use its normal claim validation, datetime
+    # conversion, typ, and serialization without changing its global registry.
+    # The unsigned intermediate is local only; replace alg before signing.
+    template = jwt.encode(payload, None, algorithm="none", headers=dict(headers, alg="none"))
+    encoded_header, claims, _ = _str2bytes(template).split(b".")
+    header = json.loads(base64url_decode(encoded_header))
+    header["alg"] = algorithm
+    protected = base64url_encode(json.dumps(header, separators=(",", ":")).encode())
+    message = protected + b"." + claims
+    return message + b"." + base64url_encode(key.sign(message, context=b""))
+
+
 class AssertionCreator(object):
     def create_normal_assertion(
             self, audience, issuer, subject, expires_at=None, expires_in=600,
@@ -91,10 +109,10 @@ class JwtAssertionCreator(AssertionCreator):
         """
         self.key = key
         self.algorithm = algorithm
-        self.headers = headers or {}
+        self.headers = dict(headers or {})
         if sha256_thumbprint:  # https://datatracker.ietf.org/doc/html/rfc7515#section-4.1.8
             self.headers["x5t#S256"] = _encode_thumbprint(
-                sha256_thumbprint, unpadded=algorithm.startswith("ES"))
+                sha256_thumbprint, unpadded=algorithm.startswith(("ES", "ML-DSA-")))
         if sha1_thumbprint:  # https://tools.ietf.org/html/rfc7515#section-4.1.7
             self.headers["x5t"] = _encode_thumbprint(sha1_thumbprint)
 
@@ -120,6 +138,8 @@ class JwtAssertionCreator(AssertionCreator):
         if not_before:
             payload['nbf'] = not_before
         payload.update(additional_claims or {})
+        if self.algorithm in ("ML-DSA-44", "ML-DSA-65", "ML-DSA-87"):
+            return _encode_mldsa(payload, self.key, self.algorithm, self.headers)
         try:
             str_or_bytes = jwt.encode(  # PyJWT 1 returns bytes, PyJWT 2 returns str
                 payload, self.key, algorithm=self.algorithm, headers=self.headers)

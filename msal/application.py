@@ -166,9 +166,14 @@ def _parse_pfx(pfx_path, passphrase_bytes):
     from cryptography.hazmat.primitives.serialization import pkcs12
     from cryptography.hazmat.backends import default_backend
     with open(pfx_path, 'rb') as f:
-        private_key, cert, _ = pkcs12.load_key_and_certificates(  # cryptography 2.5+
-            # https://cryptography.io/en/latest/hazmat/primitives/asymmetric/serialization/#cryptography.hazmat.primitives.serialization.pkcs12.load_key_and_certificates
-            f.read(), passphrase_bytes, backend=default_backend())
+        try:
+            private_key, cert, _ = pkcs12.load_key_and_certificates(
+                f.read(), passphrase_bytes, backend=default_backend())
+        except ValueError as exc:
+            raise ValueError(
+                "Could not load PFX; check the passphrase and key encoding. For "
+                "ML-DSA the provider must support seed-only PKCS#8 output. "
+                + str(exc)) from exc
     if not (private_key and cert):
         raise ValueError("Your PFX file shall contain both private key and cert")
     sha256_thumbprint, sha1_thumbprint, x5c = _extract_cert_and_thumbprints(cert)
@@ -189,6 +194,18 @@ def _load_private_key_from_pem_str(private_key_pem_str, passphrase_bytes):
         passphrase_bytes,
         backend=default_backend(),  # It was a required param until 2020
         )
+
+
+def _load_pem_leaf(pem, required):
+    if isinstance(pem, str):
+        try:
+            return _load_pem_certificate(pem)
+        except ValueError:
+            # Legacy RSA manual-thumbprint and PFX forms did not parse x5c.
+            if required:
+                raise
+    return None
+
 
 def _der_value(data, offset, expected_tag):
     if offset + 2 > len(data) or data[offset] != expected_tag:
@@ -488,6 +505,14 @@ class ClientApplication(object):
                 without digitalSignature or contentCommitment is rejected.
                 Only named P-256, P-384, and P-521 curves are supported
                 (ES256, ES384, and ES512 respectively). Other curves are rejected.
+
+                On a capable cryptography/OpenSSL installation, ML-DSA-44,
+                ML-DSA-65 and ML-DSA-87 keys also require their matching leaf
+                certificate. Use a seed-only PKCS#8 PEM, an already loaded
+                cryptography private key, or a supported PFX. See
+                :doc:`ML-DSA certificate credentials <mldsa>` for provider
+                requirements and key encoding restrictions.
+
                 This is useful when you use `Subject Name/Issuer Authentication
                 <https://github.com/AzureAD/microsoft-authentication-library-for-python/issues/60>`_
                 which is an approach to allow easier certificate rotation.
@@ -1087,6 +1112,7 @@ The reserved list: {}""".format(list(scope_set), list(reserved_scope)))
             else:
                 headers = {}
                 sha1_thumbprint = sha256_thumbprint = None
+                from . import _mldsa
                 from cryptography.hazmat.primitives.asymmetric import ec, rsa
                 passphrase_bytes = _str2bytes(
                     client_credential["passphrase"]
@@ -1095,42 +1121,58 @@ The reserved list: {}""".format(list(scope_set), list(reserved_scope)))
                     private_key, sha256_thumbprint, sha1_thumbprint, x5c, cert = _parse_pfx(
                         client_credential["private_key_pfx_path"],
                         passphrase_bytes)
+                    ml_algorithm = _mldsa.assertion_algorithm(private_key, cert)
+                    certificate_bound = bool(ml_algorithm) or isinstance(private_key, ec.EllipticCurvePrivateKey)
                     if client_credential.get("public_certificate") is True and x5c:
                         headers["x5c"] = x5c
                 elif client_credential.get("private_key"):
                     private_key = client_credential["private_key"]
+                    cert = _load_pem_leaf(
+                        client_credential.get("public_certificate"),
+                        required=not client_credential.get("thumbprint"))
                     if isinstance(private_key, (str, bytes)):
-                        loaded_key = _load_private_key_from_pem_str(
-                            private_key, passphrase_bytes)
-                        # Leave unsupported unencrypted key types to PyJWT's PEM validation.
-                        if passphrase_bytes or isinstance(
-                                loaded_key, (ec.EllipticCurvePrivateKey, rsa.RSAPrivateKey)):
-                            private_key = loaded_key
-                    cert = None
-                    ec_key = isinstance(private_key, ec.EllipticCurvePrivateKey)
-                    if ec_key:
-                        if not isinstance(client_credential.get("public_certificate"), str):
+                        from cryptography.exceptions import UnsupportedAlgorithm
+                        try:
+                            private_key = _load_private_key_from_pem_str(
+                                private_key, passphrase_bytes)
+                        except UnsupportedAlgorithm as exc:
+                            if _mldsa.subject_algorithm(cert):
+                                raise ValueError(
+                                    "ML-DSA key loading requires a capable cryptography/OpenSSL provider"
+                                ) from exc
+                            raise
+                        except ValueError as exc:
+                            if _mldsa.subject_algorithm(cert):
+                                _mldsa.check_loader_capability(cert)
+                                raise ValueError(
+                                    "Could not load ML-DSA private key: check the passphrase "
+                                    "and use supported seed-only PKCS#8 encoding") from exc
+                            raise
+                    ml_algorithm = _mldsa.assertion_algorithm(private_key, cert)
+                    certificate_bound = bool(ml_algorithm) or isinstance(private_key, ec.EllipticCurvePrivateKey)
+                    if certificate_bound:
+                        if cert is None:
                             raise ValueError(
                                 "EC private keys require a matching public_certificate "
                                 "or private_key_pfx_path; a SHA-1 thumbprint alone is insufficient")
-                        cert = _load_pem_certificate(client_credential["public_certificate"])
                         sha256_thumbprint, sha1_thumbprint, _ = (
                             _extract_cert_and_thumbprints(cert))
-
-                    if not ec_key and client_credential.get("thumbprint"):
+                    elif client_credential.get("thumbprint"):
                         # User provided a thumbprint - use it as SHA-1 (legacy/manual approach)
                         sha1_thumbprint = client_credential["thumbprint"]
                         sha256_thumbprint = None
-                    elif not ec_key and isinstance(
-                            client_credential.get('public_certificate'), str):
+                    elif cert is not None:
                         # No thumbprint provided, but we have a certificate to calculate thumbprints
-                        cert = _load_pem_certificate(client_credential["public_certificate"])
                         sha256_thumbprint, sha1_thumbprint, headers["x5c"] = (
                             _extract_cert_and_thumbprints(cert))
-                    elif not ec_key:
+                    else:
                         raise ValueError(
                             "You must provide either 'thumbprint' or 'public_certificate' "
                             "from which the thumbprint can be calculated.")
+                    # Preserve PyJWT's PEM validation for unrecognized unencrypted key types.
+                    if (not passphrase_bytes and not certificate_bound
+                            and not isinstance(private_key, rsa.RSAPrivateKey)):
+                        private_key = client_credential['private_key']
                 else:
                     raise ValueError(
                         "client_credential needs to follow this format "
@@ -1138,17 +1180,18 @@ The reserved list: {}""".format(list(scope_set), list(reserved_scope)))
                 if ("x5c" not in headers  # So the .pfx file contains no certificate
                     and isinstance(client_credential.get('public_certificate'), str)
                 ):  # Then we treat the public_certificate value as PEM content
-                    if (client_credential.get("private_key_pfx_path")
-                            and isinstance(private_key, ec.EllipticCurvePrivateKey)):
+                    if client_credential.get("private_key_pfx_path"):
                         from cryptography.hazmat.primitives import serialization
-                        supplied_leaf = _load_pem_certificate(client_credential["public_certificate"])
-                        if (supplied_leaf.public_bytes(serialization.Encoding.DER)
+                        supplied_leaf = _load_pem_leaf(
+                            client_credential["public_certificate"], required=certificate_bound)
+                        if ((certificate_bound or _mldsa.subject_algorithm(supplied_leaf))
+                                and supplied_leaf.public_bytes(serialization.Encoding.DER)
                                 != cert.public_bytes(serialization.Encoding.DER)):
                             raise ValueError("public_certificate does not match PFX leaf certificate")
                     headers["x5c"] = extract_certs(client_credential['public_certificate'])
-                if isinstance(private_key, ec.EllipticCurvePrivateKey):
+                if certificate_bound:
                     assertion_params = {
-                        "algorithm": _ec_assertion_algorithm(private_key, cert),
+                        "algorithm": ml_algorithm or _ec_assertion_algorithm(private_key, cert),
                         "sha256_thumbprint": sha256_thumbprint,
                     }
                 elif sha256_thumbprint and not authority.is_adfs:
