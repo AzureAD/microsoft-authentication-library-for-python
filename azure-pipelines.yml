@@ -107,7 +107,7 @@ extends:
         - task: PipAuthenticate@1
           displayName: 'Authenticate pip to internal feed'
           inputs:
-            artifactFeeds: 'IDDP/IDDP_PublicPackages'
+            artifactFeeds: 'IDDP/IDDP'
             onlyAddExtraIndex: false
 
         - script: |
