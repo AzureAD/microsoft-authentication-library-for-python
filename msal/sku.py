@@ -2,5 +2,5 @@
 """
 
 # The __init__.py will import this. Not the other way around.
-__version__ = "1.40.0rc1"
+__version__ = "1.40.0rc2"
 SKU = "MSAL.Python"
