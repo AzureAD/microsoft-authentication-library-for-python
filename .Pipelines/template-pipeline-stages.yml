@@ -94,25 +94,24 @@ stages:
       ob_outputDirectory: '$(Build.ArtifactStagingDirectory)'
     strategy:
       matrix:
-        ${{ if ne(parameters.runPublish, true) }}:
-          Python310: { python.version: '3.10' }
+        Python310: { python.version: '3.10' }
         Python311: { python.version: '3.11' }
         Python312: { python.version: '3.12' }
         Python313: { python.version: '3.13' }
         Python314: { python.version: '3.14' }
       maxParallel: 6
     steps:
-    - task: UsePythonVersion@0
-      displayName: 'Use Python $(python.version)'
-      inputs:
-        versionSpec: '$(python.version)'
-
     - ${{ if eq(parameters.runPublish, true) }}:
       - task: PipAuthenticate@1
         displayName: 'Authenticate pip to internal feed'
         inputs:
           artifactFeeds: 'IDDP'
           onlyAddExtraIndex: false
+
+    - task: UsePythonVersion@0
+      displayName: 'Use Python $(python.version)'
+      inputs:
+        versionSpec: '$(python.version)'
 
     - bash: |
         set -euo pipefail
@@ -213,14 +212,20 @@ stages:
       ob_outputDirectory: '$(Build.ArtifactStagingDirectory)'
     strategy:
       matrix:
-        ${{ if ne(parameters.runPublish, true) }}:
-          Python310: { python.version: '3.10' }
+        Python310: { python.version: '3.10' }
         Python311: { python.version: '3.11' }
         Python312: { python.version: '3.12' }
         Python313: { python.version: '3.13' }
         Python314: { python.version: '3.14' }
       maxParallel: 6
     steps:
+    - ${{ if eq(parameters.runPublish, true) }}:
+      - task: PipAuthenticate@1
+        displayName: 'Authenticate pip to internal feed'
+        inputs:
+          artifactFeeds: 'IDDP'
+          onlyAddExtraIndex: false
+
     - task: UsePythonVersion@0
       displayName: 'Use Python $(python.version)'
       inputs:
@@ -249,13 +254,6 @@ stages:
       condition: ne(variables['System.PullRequest.IsFork'], 'True')
       env:
         LAB_AUTH_B64: $(LabAuth)
-
-    - ${{ if eq(parameters.runPublish, true) }}:
-      - task: PipAuthenticate@1
-        displayName: 'Authenticate pip to internal feed'
-        inputs:
-          artifactFeeds: 'IDDP'
-          onlyAddExtraIndex: false
 
     - bash: |
         set -euo pipefail
