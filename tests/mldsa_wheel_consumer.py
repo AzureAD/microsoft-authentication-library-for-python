@@ -10,7 +10,6 @@ import msal
 import pytest
 from cryptography import x509
 from cryptography.exceptions import UnsupportedAlgorithm
-from cryptography.hazmat.primitives.asymmetric import mldsa
 
 from msal.oauth2cli.assertion import JwtAssertionCreator
 from tests.mldsa_verifier import verify_with_jdk
@@ -27,6 +26,7 @@ def installed_wheel():
 
 @pytest.fixture(scope="module", params=PARAMETERS, ids=["44", "65", "87"])
 def signer(request):
+    from cryptography.hazmat.primitives.asymmetric import mldsa
     n, _, size = request.param
     key = getattr(mldsa, "MLDSA{}PrivateKey".format(n)).generate()
     return n, size, key, certificate(key, rsa_key())
@@ -91,6 +91,12 @@ def test_public_grant(signer, flow):
     http = transport()
     app = application({"private_key": pem_key(key), "public_certificate": pem_cert(cert)},
                       http, {"custom": "preserved"})
+    grant, fields = exercise_grant(app, flow)
+    assert len(http.post_calls) == 1
+    check_call(http.post_calls[0], cert, n, size, grant, fields)
+
+
+def exercise_grant(app, flow):
     scope = ["api://resource/read"]
     grant, fields = flow, {}
     if flow == "client_credentials":
@@ -109,8 +115,7 @@ def test_public_grant(signer, flow):
         grant = "urn:ietf:params:oauth:grant-type:jwt-bearer"
         fields = {"assertion": "incoming", "requested_token_use": "on_behalf_of"}
     assert result.get("access_token")
-    assert len(http.post_calls) == 1
-    check_call(http.post_calls[0], cert, n, size, grant, fields)
+    return grant, fields
 
 
 def test_assertion_expiry_boundary(signer):
@@ -140,6 +145,7 @@ def test_failure_precedes_token_post(signer, failure):
     credential = {"private_key": key, "public_certificate": pem_cert(cert)}
     http = transport()
     if failure == "mismatch":
+        from cryptography.hazmat.primitives.asymmetric import mldsa
         credential["private_key"] = getattr(mldsa, "MLDSA{}PrivateKey".format(n)).generate()
         with pytest.raises(ValueError, match="does not match"):
             application(credential, http).acquire_token_for_client(["scope"])

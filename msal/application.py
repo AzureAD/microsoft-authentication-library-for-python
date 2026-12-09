@@ -1131,24 +1131,10 @@ The reserved list: {}""".format(list(scope_set), list(reserved_scope)))
                         client_credential.get("public_certificate"),
                         required=not client_credential.get("thumbprint"))
                     if isinstance(private_key, (str, bytes)):
-                        from cryptography.exceptions import UnsupportedAlgorithm
-                        try:
-                            private_key = _load_private_key_from_pem_str(
-                                private_key, passphrase_bytes)
-                        except UnsupportedAlgorithm as exc:
-                            if _mldsa.subject_algorithm(cert):
-                                raise ValueError(
-                                    "ML-DSA key loading requires a capable cryptography/OpenSSL provider"
-                                ) from exc
-                            raise
-                        except ValueError as exc:
-                            if _mldsa.subject_algorithm(cert):
-                                _mldsa.check_loader_capability(cert)
-                                raise ValueError(
-                                    "Could not load ML-DSA private key: check the passphrase "
-                                    "and use supported seed-only PKCS#8 encoding") from exc
-                            raise
-                    ml_algorithm = _mldsa.assertion_algorithm(private_key, cert)
+                        private_key, ml_algorithm = _mldsa.load_pem(
+                            private_key, passphrase_bytes, cert, _load_private_key_from_pem_str)
+                    else:
+                        ml_algorithm = _mldsa.assertion_algorithm(private_key, cert)
                     certificate_bound = bool(ml_algorithm) or isinstance(private_key, ec.EllipticCurvePrivateKey)
                     if certificate_bound:
                         if cert is None:
