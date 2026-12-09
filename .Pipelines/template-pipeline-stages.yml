@@ -117,17 +117,9 @@ stages:
     - bash: |
         set -euo pipefail
         python -m pip install --upgrade pip
-        if [ "${PIN_SETUPTOOLS:-}" = true ]; then
-          pip install setuptools==84.2.0
-          pip install --no-build-isolation -r requirements.txt
-        else
-          pip install -r requirements.txt
-        fi
+        pip install -r requirements.txt
         pip install pytest pytest-timeout
       displayName: 'Install Python dependencies'
-      ${{ if eq(parameters.runPublish, true) }}:
-        env:
-          PIN_SETUPTOOLS: 'true'
 
     - bash: |
         set -o pipefail
@@ -268,17 +260,9 @@ stages:
     - bash: |
         set -euo pipefail
         python -m pip install --upgrade pip
-        if [ "${PIN_SETUPTOOLS:-}" = true ]; then
-          pip install setuptools==84.2.0
-          pip install --no-build-isolation -r requirements.txt
-        else
-          pip install -r requirements.txt
-        fi
+        pip install -r requirements.txt
         pip install pytest pytest-timeout
       displayName: 'Install Python dependencies'
-      ${{ if eq(parameters.runPublish, true) }}:
-        env:
-          PIN_SETUPTOOLS: 'true'
 
     - bash: |
         set -o pipefail
