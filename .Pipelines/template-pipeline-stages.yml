@@ -113,6 +113,13 @@ stages:
         artifactFeeds: 'IDDP/IDDP'
         onlyAddExtraIndex: false
 
+    # TEMP DEBUG: remove once the feed works
+    - bash: |
+        echo "Project: $(System.TeamProject)"
+        pip download setuptools --no-deps -d /tmp/dbg -v 2>&1 | grep -Ei "http|40[0-9]|error|index" | sed -E 's#//[^@/]+@#//***@#' || true
+      displayName: 'DEBUG feed access'
+      continueOnError: true
+
     - bash: |
         set -euo pipefail
         python -m pip install --upgrade pip
