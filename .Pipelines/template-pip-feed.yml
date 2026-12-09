@@ -1,5 +1,5 @@
 # Routes pip through an Azure Artifacts feed, because the network-isolated agents
-# cannot reach pypi.org. Pattern borrowed from Azure/azure-sdk-for-python.
+# cannot reach pypi.org. Uses the IDDP public-packages feed (PyPI upstream).
 #
 # Use it twice around UsePythonVersion@0:
 #   - phase: default  BEFORE it. UsePythonVersion@0 may upgrade pip when it downloads a
@@ -11,11 +11,10 @@ parameters:
   values: [default, auth]
 - name: feedName
   type: string
-  # TODO: replace with the IDDP/MSAL-owned feed (e.g. <Project>_PublicPackages) once confirmed.
-  default: 'public/azure-sdk-for-python'
+  default: 'IDDP/IDDP_PublicPackages'
 - name: feedUrl
   type: string
-  default: 'https://pkgs.dev.azure.com/azure-sdk/public/_packaging/azure-sdk-for-python/pypi/simple/'
+  default: 'https://pkgs.dev.azure.com/IdentityDivision/IDDP/_packaging/IDDP_PublicPackages/pypi/simple/'
 
 steps:
 - ${{ if eq(parameters.phase, 'default') }}:
