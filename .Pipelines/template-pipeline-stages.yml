@@ -107,6 +107,13 @@ stages:
       inputs:
         versionSpec: '$(python.version)'
 
+    - ${{ if eq(parameters.runPublish, true) }}:
+      - task: PipAuthenticate@1
+        displayName: 'Authenticate pip to internal feed'
+        inputs:
+          artifactFeeds: 'IDDP/IDDP'
+          onlyAddExtraIndex: false
+
     - bash: |
         set -euo pipefail
         python -m pip install --upgrade pip
@@ -242,6 +249,13 @@ stages:
       condition: ne(variables['System.PullRequest.IsFork'], 'True')
       env:
         LAB_AUTH_B64: $(LabAuth)
+
+    - ${{ if eq(parameters.runPublish, true) }}:
+      - task: PipAuthenticate@1
+        displayName: 'Authenticate pip to internal feed'
+        inputs:
+          artifactFeeds: 'IDDP/IDDP'
+          onlyAddExtraIndex: false
 
     - bash: |
         set -euo pipefail
