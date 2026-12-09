@@ -1,7 +1,7 @@
 import configparser
 import os
 import re
-from unittest import TestCase
+from unittest import SkipTest, TestCase
 import warnings
 import xml.etree.ElementTree as ET
 
@@ -11,9 +11,14 @@ from msal.application import (
     _str2bytes, _load_private_key_from_pem_str, _parse_pfx)
 
 
-latest_cryptography_version = ET.fromstring(
-    requests.get("https://pypi.org/rss/project/cryptography/releases.xml").text
-    ).findall("./channel/item/title")[0].text
+def get_latest_cryptography_version():
+    # Fetched lazily so that merely importing this module needs no network
+    try:
+        return ET.fromstring(
+            requests.get("https://pypi.org/rss/project/cryptography/releases.xml").text
+            ).findall("./channel/item/title")[0].text
+    except requests.exceptions.RequestException as e:
+        raise SkipTest("Unable to query PyPI: {}".format(e))
 
 
 def get_current_ceiling():
@@ -35,6 +40,7 @@ class CryptographyTestCase(TestCase):
 
     def test_should_be_run_with_latest_version_of_cryptography(self):
         import cryptography
+        latest_cryptography_version = get_latest_cryptography_version()
         if cryptography.__version__ != latest_cryptography_version:
             warnings.warn(
                 "We are using cryptography {} but we should test with latest {} instead. "
@@ -53,7 +59,7 @@ class CryptographyTestCase(TestCase):
                 "Did cryptography deprecate the functions that we used?")
 
     def test_ceiling_should_be_latest_cryptography_version_plus_three(self):
-        expected_ceiling = int(latest_cryptography_version.split(".")[0]) + 3
+        expected_ceiling = int(get_latest_cryptography_version().split(".")[0]) + 3
         current_ceiling = get_current_ceiling()
         if expected_ceiling != current_ceiling:
             warnings.warn(
