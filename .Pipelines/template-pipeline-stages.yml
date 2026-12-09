@@ -94,6 +94,8 @@ stages:
       ob_outputDirectory: '$(Build.ArtifactStagingDirectory)'
     strategy:
       matrix:
+        ${{ if ne(parameters.runPublish, true) }}:
+          Python310: { python.version: '3.10' }
         Python311: { python.version: '3.11' }
         Python312: { python.version: '3.12' }
         Python313: { python.version: '3.13' }
@@ -211,6 +213,8 @@ stages:
       ob_outputDirectory: '$(Build.ArtifactStagingDirectory)'
     strategy:
       matrix:
+        ${{ if ne(parameters.runPublish, true) }}:
+          Python310: { python.version: '3.10' }
         Python311: { python.version: '3.11' }
         Python312: { python.version: '3.12' }
         Python313: { python.version: '3.13' }
