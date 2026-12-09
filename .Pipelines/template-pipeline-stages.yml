@@ -102,10 +102,16 @@ stages:
         Python314: { python.version: '3.14' }
       maxParallel: 6
     steps:
+    - template: template-pip-feed.yml
+      parameters: { phase: default }
+
     - task: UsePythonVersion@0
       displayName: 'Use Python $(python.version)'
       inputs:
         versionSpec: '$(python.version)'
+
+    - template: template-pip-feed.yml
+      parameters: { phase: auth }
 
     - bash: |
         set -euo pipefail
@@ -214,10 +220,16 @@ stages:
         Python314: { python.version: '3.14' }
       maxParallel: 6
     steps:
+    - template: template-pip-feed.yml
+      parameters: { phase: default }
+
     - task: UsePythonVersion@0
       displayName: 'Use Python $(python.version)'
       inputs:
         versionSpec: '$(python.version)'
+
+    - template: template-pip-feed.yml
+      parameters: { phase: auth }
 
     - task: AzureKeyVault@2
       displayName: 'Fetch MSID Lab certificate from Key Vault'

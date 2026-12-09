@@ -1,0 +1,34 @@
+# Routes pip through an Azure Artifacts feed, because the network-isolated agents
+# cannot reach pypi.org. Pattern borrowed from Azure/azure-sdk-for-python.
+#
+# Use it twice around UsePythonVersion@0:
+#   - phase: default  BEFORE it. UsePythonVersion@0 may upgrade pip when it downloads a
+#                     Python, and that must not hit pypi.org.
+#   - phase: auth     AFTER it, before any "pip install".
+parameters:
+- name: phase
+  type: string
+  values: [default, auth]
+- name: feedName
+  type: string
+  # TODO: replace with the IDDP/MSAL-owned feed (e.g. <Project>_PublicPackages) once confirmed.
+  default: 'public/azure-sdk-for-python'
+- name: feedUrl
+  type: string
+  default: 'https://pkgs.dev.azure.com/azure-sdk/public/_packaging/azure-sdk-for-python/pypi/simple/'
+
+steps:
+- ${{ if eq(parameters.phase, 'default') }}:
+  - bash: |
+      if [ -z "${PIP_INDEX_URL:-}" ]; then
+        echo "##vso[task.setvariable variable=PIP_INDEX_URL]${{ parameters.feedUrl }}"
+      else
+        echo "PIP_INDEX_URL already set; preserving existing value."
+      fi
+    displayName: 'Default pip to the internal feed'
+- ${{ if eq(parameters.phase, 'auth') }}:
+  - task: PipAuthenticate@1
+    displayName: 'Authenticate pip to the internal feed'
+    inputs:
+      artifactFeeds: '${{ parameters.feedName }}'
+      onlyAddExtraIndex: false
