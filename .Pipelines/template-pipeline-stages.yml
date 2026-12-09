@@ -111,7 +111,7 @@ stages:
       - task: PipAuthenticate@1
         displayName: 'Authenticate pip to internal feed'
         inputs:
-          artifactFeeds: 'IDDP/IDDP'
+          artifactFeeds: 'IDDP'
           onlyAddExtraIndex: false
 
     - bash: |
@@ -254,7 +254,7 @@ stages:
       - task: PipAuthenticate@1
         displayName: 'Authenticate pip to internal feed'
         inputs:
-          artifactFeeds: 'IDDP/IDDP'
+          artifactFeeds: 'IDDP'
           onlyAddExtraIndex: false
 
     - bash: |
