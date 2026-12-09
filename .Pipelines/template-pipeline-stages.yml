@@ -116,7 +116,10 @@ stages:
     # TEMP DEBUG: remove once the feed works
     - bash: |
         echo "Project: $(System.TeamProject)"
-        pip download setuptools --no-deps -d /tmp/dbg -v 2>&1 | grep -Ei "http|40[0-9]|error|index" | sed -E 's#//[^@/]+@#//***@#' || true
+        for pkg in alembic setuptools; do
+          echo "=== $pkg ==="
+          pip download "$pkg" --no-deps -d /tmp/dbg -v 2>&1 | grep -Ei "http|40[0-9]|error|index|saved" | sed -E 's#//[^@/]+@#//***@#' || true
+        done
       displayName: 'DEBUG feed access'
       continueOnError: true
 
