@@ -99,16 +99,16 @@ extends:
         variables:
           ob_outputDirectory: '$(Build.ArtifactStagingDirectory)'
         steps:
-        - template: .Pipelines/template-pip-feed.yml
-          parameters: { phase: default }
-
         - task: UsePythonVersion@0
           inputs:
             versionSpec: '3.9'
           displayName: 'Set up Python 3.9'
 
-        - template: .Pipelines/template-pip-feed.yml
-          parameters: { phase: auth }
+        - task: PipAuthenticate@1
+          displayName: 'Authenticate pip to internal feed'
+          inputs:
+            artifactFeeds: 'IDDP/IDDP_PublicPackages'
+            onlyAddExtraIndex: false
 
         - script: |
             python -m pip install --upgrade pip
