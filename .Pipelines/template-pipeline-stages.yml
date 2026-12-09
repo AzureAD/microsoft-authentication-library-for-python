@@ -250,11 +250,12 @@ stages:
       env:
         LAB_AUTH_B64: $(LabAuth)
 
-    - task: PipAuthenticate@1
-      displayName: 'Authenticate pip to internal feed'
-      inputs:
-        artifactFeeds: 'IDDP/IDDP'
-        onlyAddExtraIndex: false
+    - ${{ if eq(parameters.runPublish, true) }}:
+      - task: PipAuthenticate@1
+        displayName: 'Authenticate pip to internal feed'
+        inputs:
+          artifactFeeds: 'IDDP/IDDP'
+          onlyAddExtraIndex: false
 
     - bash: |
         set -euo pipefail
