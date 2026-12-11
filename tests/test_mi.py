@@ -52,6 +52,8 @@ from msal.managed_identity import (
     SERVICE_FABRIC,
     DEFAULT_TO_VM,
     _create_service_fabric_http_client,
+    _obtain_token_on_app_service,
+    _obtain_token_on_machine_learning,
     _obtain_token_on_service_fabric,
     _ServiceFabricHTTPAdapter,
     _create_owned_service_fabric_http_client,
@@ -325,6 +327,7 @@ class AppServiceTestCase(ClientTestCase):
                 'http://localhost',
                 params={'api-version': '2019-08-01', 'resource': 'R', 'mi_res_id': '1234'},
                 headers={'X-IDENTITY-HEADER': 'foo', 'Metadata': 'true'},
+                allow_redirects=False,
                 )
 
     def test_past_expires_on_should_not_be_cached_long(self):
@@ -456,6 +459,63 @@ class ServiceFabricTestCase(ClientTestCase):
                     "error_description": raw_error,
                 }, self.app.acquire_token_for_client(resource="R"))
                 self.assertEqual({}, self.app._token_cache._cache)
+
+
+class _IdentityEndpointRequestHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.server.requests.append({
+            name.lower(): value for name, value in self.headers.items()})
+        location = self.server.redirect_to
+        body = json.dumps({
+            "access_token": "AT",
+            "expires_on": str(int(time.time()) + 3600),
+            "resource": "R",
+        }).encode("utf-8")
+        self.send_response(302 if location else 200)
+        if location:
+            self.send_header("Location", location)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):
+        pass
+
+
+class IdentityEndpointRedirectTestCase(unittest.TestCase):
+    def _serve(self):
+        server = ThreadingHTTPServer(
+            ("127.0.0.1", 0), _IdentityEndpointRequestHandler)
+        server.requests = []
+        server.redirect_to = None
+        thread = threading.Thread(
+            target=lambda: server.serve_forever(poll_interval=0.01))
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server, "http://127.0.0.1:{}/token".format(server.server_port)
+
+    def test_secret_header_should_not_be_replayed_to_a_redirect_target(self):
+        for obtain_token, secret_header in [
+            (_obtain_token_on_app_service, "x-identity-header"),
+            (_obtain_token_on_machine_learning, "secret"),
+        ]:
+            with self.subTest(obtain_token=obtain_token.__name__):
+                elsewhere, elsewhere_endpoint = self._serve()
+                endpoint_server, endpoint = self._serve()
+                endpoint_server.redirect_to = elsewhere_endpoint
+                session = requests.Session()
+                self.addCleanup(session.close)
+                session.trust_env = False
+                with self.assertRaisesRegex(ManagedIdentityError, "302"):
+                    obtain_token(session, endpoint, "THE-SECRET", {}, "R")
+                self.assertEqual(
+                    ["THE-SECRET"],
+                    [request[secret_header]
+                        for request in endpoint_server.requests])
+                self.assertEqual([], elsewhere.requests)
 
 
 class _ServiceFabricTlsRequestHandler(BaseHTTPRequestHandler):

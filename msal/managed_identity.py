@@ -628,6 +628,14 @@ def _adjust_param(params, managed_identity, types_mapping=None):
     if id_name:
         params[id_name] = managed_identity[ManagedIdentity.ID]
 
+def _raise_if_redirected(resp, source):
+    # An identity endpoint has no reason to redirect. Requests replays the
+    # original headers on a redirect and strips only Authorization, so following
+    # one would hand the endpoint's secret header to a host of its choosing.
+    if 300 <= resp.status_code < 400:
+        raise ManagedIdentityError(
+            "{} returned a redirect (HTTP {}).".format(source, resp.status_code))
+
 def _obtain_token_on_azure_vm(http_client, managed_identity, resource):
     # Based on https://docs.microsoft.com/en-us/azure/active-directory/managed-identities-azure-resources/how-to-use-vm-token#get-a-token-using-http
     logger.debug("Obtaining token via managed identity on Azure VM")
@@ -692,7 +700,9 @@ def _obtain_token_on_app_service(
             # It will be needed by Azure Automation
             # https://docs.microsoft.com/en-us/azure/automation/enable-managed-identity-for-automation#get-access-token-for-system-assigned-managed-identity-using-http-get
             },
+        allow_redirects=False,
         )
+    _raise_if_redirected(resp, "App Service")
     try:
         payload = json.loads(resp.text)
         if payload.get("access_token") and payload.get("expires_on"):
@@ -726,7 +736,9 @@ def _obtain_token_on_machine_learning(
         endpoint,
         params=params,
         headers={"secret": secret},
+        allow_redirects=False,
         )
+    _raise_if_redirected(resp, "Machine Learning")
     try:
         payload = json.loads(resp.text)
         if payload.get("access_token") and payload.get("expires_on"):
