@@ -509,8 +509,9 @@ class IdentityEndpointRedirectTestCase(unittest.TestCase):
                 session = requests.Session()
                 self.addCleanup(session.close)
                 session.trust_env = False
-                with self.assertRaisesRegex(ManagedIdentityError, "302"):
-                    obtain_token(session, endpoint, "THE-SECRET", {}, "R")
+                result = obtain_token(session, endpoint, "THE-SECRET", {}, "R")
+                self.assertEqual("invalid_request", result["error"])
+                self.assertIn("302", result["error_description"])
                 self.assertEqual(
                     ["THE-SECRET"],
                     [request[secret_header]
