@@ -29,7 +29,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 import logging
 
-from .mex import Mex
+from .mex import Mex, _is_https
 from .wstrust_response import parse_response
 
 logger = logging.getLogger(__name__)
@@ -39,6 +39,9 @@ def send_request(
         **kwargs):
     if not endpoint_address:
         raise ValueError("WsTrust endpoint address can not be empty")
+    if not _is_https(endpoint_address):
+        raise ValueError(
+            "WsTrust endpoint address must be https: %s" % endpoint_address)
     if soap_action is None:
         if '/trust/2005/usernamemixed' in endpoint_address:
             soap_action = Mex.ACTION_2005

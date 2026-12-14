@@ -31,10 +31,12 @@ except ImportError:
     from xml.etree import ElementTree as ET
 import os
 
-from msal.wstrust_request import _build_rst, escape_xml
+from msal.mex import Mex
+from msal.wstrust_request import _build_rst, escape_xml, send_request
 from msal.wstrust_response import *
 
 from tests import unittest
+from tests.http_client import MinimalResponse, RecordingHttpClient
 
 
 class Test_WsTrustResponse(unittest.TestCase):
@@ -110,3 +112,27 @@ class Test_WsTrustRequest(unittest.TestCase):
         self.assertEqual(rst.count('<wsse:Username>'), 1)
         self.assertNotIn('<x>INJECTED', rst)
 
+    def test_non_https_endpoint_receives_no_password(self):
+        http_client = RecordingHttpClient()
+        for address in (
+                'http://fs.contoso.com/adfs/services/trust/13/usernamemixed',
+                'HTTP://fs.contoso.com/adfs/services/trust/13/usernamemixed',
+                ):
+            with self.assertRaises(ValueError):
+                send_request('alice@contoso.com', 'password',
+                    'urn:federation:MicrosoftOnline',
+                    address, Mex.ACTION_13, http_client)
+        self.assertEqual([], http_client.post_calls)
+
+    def test_https_endpoint_is_accepted(self):
+        with open(os.path.join(os.path.dirname(__file__), "rst_response.xml")) as f:
+            rstr = f.read()
+        http_client = RecordingHttpClient()
+        http_client.add_post_route(
+            lambda call: True,
+            lambda call: MinimalResponse(status_code=200, text=rstr))
+        address = 'https://fs.contoso.com/adfs/services/trust/13/usernamemixed'
+        result = send_request('alice@contoso.com', 'password',
+            'urn:federation:MicrosoftOnline', address, Mex.ACTION_13, http_client)
+        self.assertEqual(address, http_client.post_calls[0]["url"])
+        self.assertEqual(SAML_TOKEN_TYPE_V1, result["type"])
