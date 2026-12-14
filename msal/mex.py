@@ -43,7 +43,17 @@ def _xpath_of_root(route_to_leaf):
     return '/'.join(route_to_leaf + ['..'] * (len(route_to_leaf)-1))
 
 
+def _is_https(url):
+    # The WsTrust leg carries the end user's cleartext password, so every url
+    # on the way to it (the MEX document, and the endpoint the RST is sent to)
+    # has to be https. Also used by wstrust_request.py.
+    return bool(url) and url.lower().startswith("https://")
+
+
 def send_request(mex_endpoint, http_client, **kwargs):
+    if not _is_https(mex_endpoint):
+        raise ValueError(
+            "MEX endpoint address must be https: %s" % mex_endpoint)
     mex_resp = http_client.get(mex_endpoint, **kwargs)
     mex_resp.raise_for_status()
     try:
@@ -121,7 +131,7 @@ class Mex(object):
             binding = bindings.get(binding_name)
             if binding and binding["policy_uri"] in policy_ids:
                 address = port.find('wsa10:EndpointReference/wsa10:Address', self.NS)
-                if address is not None and address.text.lower().startswith("https://"):
+                if address is not None and _is_https(address.text):
                     endpoints.append(
                         {"address": address.text, "action": binding["action"]})
         return endpoints
