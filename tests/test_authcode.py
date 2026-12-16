@@ -82,6 +82,48 @@ class TestAuthCodeReceiver(unittest.TestCase):
             self.assertEqual(result.get("code"), test_code)
             self.assertEqual(result.get("state"), test_state)
 
+    def test_auth_response_secrets_are_redacted_from_log(self):
+        """Test that the auth code and client_info do not reach the DEBUG log"""
+        test_code = "test_auth_code_12345"
+        test_client_info = "eyJ1aWQiOiAidGVzdC1vaWQiLCAidXRpZCI6ICJ0ZXN0LXRpZCJ9"
+        with AuthCodeReceiver() as receiver:
+            receiver._scheduled_actions = [(
+                1,
+                lambda: requests.post(
+                    "http://localhost:{}".format(receiver.get_port()),
+                    data={
+                        "code": test_code,
+                        "state": "expected_state",
+                        "client_info": test_client_info,
+                        },
+                )
+            )]
+            with self.assertLogs("msal.oauth2cli.authcode", level="DEBUG") as logs:
+                result = receiver.get_auth_response(
+                    timeout=3, state="expected_state")
+        self.assertEqual(result.get("code"), test_code,
+            "The caller still receives the unredacted auth response")
+        logged = "\n".join(logs.output)
+        self.assertNotIn(test_code, logged)
+        self.assertNotIn(test_client_info, logged)
+
+    def test_query_string_is_redacted_from_log(self):
+        """Test that a response_mode=query redirect does not log its auth code"""
+        test_code = "test_auth_code_67890"
+        with AuthCodeReceiver() as receiver:
+            receiver._scheduled_actions = [(
+                1,
+                lambda: requests.get(
+                    "http://localhost:{}".format(receiver.get_port()), params={
+                        "code": test_code,
+                        "state": "expected_state",
+                    }
+                )
+            )]
+            with self.assertLogs("msal.oauth2cli.authcode", level="DEBUG") as logs:
+                receiver.get_auth_response(timeout=3, state="expected_state")
+        self.assertNotIn(test_code, "\n".join(logs.output))
+
     def test_idle_and_incomplete_connections_do_not_block_callback(self):
         with ExitStack() as sockets, AuthCodeReceiver() as receiver:
             def browser_connection(body=None, incomplete=False):
