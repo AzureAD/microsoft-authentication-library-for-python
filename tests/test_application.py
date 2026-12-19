@@ -576,6 +576,63 @@ class TestClientApplicationForAuthorityMigration(unittest.TestCase):
             self.app.acquire_token_silent(["different scope"], self.account)
 
 
+@patch(_OIDC_DISCOVERY, new=_OIDC_DISCOVERY_MOCK)
+class TestRemoveAccountForAuthorityAliases(unittest.TestCase):
+    """One account can have entries under several aliases of one authority,
+    for example in a cache shared with an SDK that wrote sts.windows.net."""
+
+    environment_in_app = "login.microsoftonline.com"
+    environment_in_cache = "sts.windows.net"
+    client_id = "my_app"
+    scopes = ["s1", "s2"]
+    uid = "uid"
+    utid = "utid"
+
+    def setUp(self):
+        self.home_account_id = "{}.{}".format(self.uid, self.utid)
+        self.cache = msal.SerializableTokenCache()
+        for environment in (self.environment_in_app, self.environment_in_cache):
+            self.cache.add({
+                "client_id": self.client_id,
+                "scope": self.scopes,
+                "token_endpoint": "https://{}/common/oauth2/v2.0/token".format(
+                    environment),
+                "response": build_response(
+                    uid=self.uid, utid=self.utid,
+                    access_token="an access token from " + environment,
+                    refresh_token="a refresh token from " + environment,
+                    id_token=build_id_token(
+                        aud=self.client_id, preferred_username="me@contoso.com")),
+            })  # The add(...) helper populates correct home_account_id
+        self.app = ClientApplication(
+            self.client_id,
+            authority="https://{}/common".format(self.environment_in_app),
+            token_cache=self.cache)
+        self.app._get_instance_metadata = lambda instance: [{
+            "aliases": [self.environment_in_app, self.environment_in_cache]}]
+
+    def test_remove_account_should_remove_tokens_under_every_alias(self):
+        account = self.app.get_accounts()[0]
+        self.assertEqual(self.environment_in_app, account.get("environment"),
+            "get_accounts() returns one environment at a time")
+
+        self.app.remove_account(account)
+
+        mine = {"home_account_id": self.home_account_id}
+        for credential_type in (
+                msal.TokenCache.CredentialType.ACCESS_TOKEN,
+                msal.TokenCache.CredentialType.REFRESH_TOKEN,
+                msal.TokenCache.CredentialType.ID_TOKEN,
+                msal.TokenCache.CredentialType.ACCOUNT,
+        ):
+            self.assertEqual([], [
+                entry.get("environment") for entry in self.cache.search(
+                    credential_type, query=mine)],
+                "{} should be gone from every alias".format(credential_type))
+        self.assertEqual([], self.app.get_accounts(),
+            "A signed-out account should not come back from an alias")
+
+
 class TestApplicationForClientCapabilities(unittest.TestCase):
 
     def test_capabilities_and_id_token_claims_merge(self):
