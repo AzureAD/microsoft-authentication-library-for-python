@@ -1727,6 +1727,26 @@ class TestRemoveTokensForClient(unittest.TestCase):
         self.assertEqual(1, len(remaining_tokens))
         self.assertEqual(at_for_user, remaining_tokens[0].get("secret"))
 
+    def test_remove_tokens_for_client_should_remove_fmi_path_tokens(self):
+        fmi_path = "SomeFmiPath/FmiCredentialPath"
+        cca = msal.ConfidentialClientApplication(
+            "client_id", client_credential="secret",
+            authority="https://login.microsoftonline.com/microsoft.onmicrosoft.com")
+        requests_sent = []
+        def mock_post(url, **kwargs):
+            requests_sent.append(url)
+            return MinimalResponse(status_code=200, text=json.dumps({
+                "access_token": "AT for an FMI path", "expires_in": 3600}))
+        cca.acquire_token_for_client(["scope"], fmi_path=fmi_path, post=mock_post)
+        cca.remove_tokens_for_client()
+        self.assertEqual(
+            {}, cca.token_cache._cache.get(
+                msal.TokenCache.CredentialType.ACCESS_TOKEN, {}),
+            "An FMI-path AT should not survive remove_tokens_for_client()")
+        cca.acquire_token_for_client(["scope"], fmi_path=fmi_path, post=mock_post)
+        self.assertEqual(2, len(requests_sent),
+            "The removed AT should not be served to a subsequent request")
+
 
 @patch(_OIDC_DISCOVERY, new=_OIDC_DISCOVERY_MOCK)
 class TestScopeDecoration(unittest.TestCase):
