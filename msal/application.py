@@ -1948,7 +1948,8 @@ The reserved list: {}""".format(list(scope_set), list(reserved_scope)))
                     if int(entry["refresh_on"]) < now:  # aging
                         refresh_reason = msal.telemetry.AT_AGING
                         break  # With a fallback in hand, we break here to go refresh
-                self._build_telemetry_context(-1).hit_an_access_token()
+                self._build_telemetry_context(
+                    -1, correlation_id=correlation_id).hit_an_access_token()
                 return access_token_from_cache  # It is still good as new
         else:
             refresh_reason = msal.telemetry.FORCE_REFRESH  # TODO: It could also mean claims_challenge
