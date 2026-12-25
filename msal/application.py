@@ -4,6 +4,7 @@ import json
 import time
 import logging
 import platform
+import re
 import sys
 import warnings
 from threading import Lock
@@ -332,6 +333,25 @@ def _preferred_browser():
             pass  # We may still proceed
     return None
 
+
+_CONTROL_CHARACTER_IN_HEADER_VALUE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _set_ccs_routing_hint(headers, prefix, value):
+    # The CCS routing hint is assembled from data that MSAL did not produce:
+    # a client_info coming back to a web app's redirect_uri, a home_account_id
+    # read back from the token cache, or a caller-supplied username or object id.
+    # A control character in any of them would terminate the X-AnchorMailbox
+    # field and let the rest of the value forge additional request headers,
+    # so such a hint is dropped. It only helps the service route the request,
+    # therefore losing it does not affect the outcome.
+    hint = "{}:{}".format(prefix, value)
+    if _CONTROL_CHARACTER_IN_HEADER_VALUE.search(hint):
+        logger.debug("Dropping a CCS routing hint that is not a valid header value")
+        return
+    headers["X-AnchorMailbox"] = hint
+
+
 def _is_ssh_cert_or_pop_request(token_type, auth_scheme) -> bool:
     return token_type == "ssh-cert" or token_type == "pop" or isinstance(auth_scheme, msal.auth_scheme.PopAuthScheme)
 
@@ -354,13 +374,14 @@ class _ClientWithCcsRoutingInfo(Client):
             ) if auth_response.get("client_info") else {}
         if "uid" in client_info and "utid" in client_info:
             # Note: The value of X-AnchorMailbox is also case-insensitive
-            headers["X-AnchorMailbox"] = "Oid:{uid}@{utid}".format(**client_info)
+            _set_ccs_routing_hint(
+                headers, "Oid", "{uid}@{utid}".format(**client_info))
         return super(_ClientWithCcsRoutingInfo, self).obtain_token_by_auth_code_flow(
             auth_code_flow, auth_response, headers=headers, **kwargs)
 
     def obtain_token_by_username_password(self, username, password, **kwargs):
         headers = kwargs.pop("headers", {})
-        headers["X-AnchorMailbox"] = "upn:{}".format(username)
+        _set_ccs_routing_hint(headers, "upn", username)
         return super(_ClientWithCcsRoutingInfo, self).obtain_token_by_username_password(
             username, password, headers=headers, **kwargs)
 
@@ -2101,8 +2122,8 @@ The reserved list: {}""".format(list(scope_set), list(reserved_scope)))
             logger.debug("Cache attempts an RT")
             headers = telemetry_context.generate_headers()
             if query.get("home_account_id"):  # Then use it as CCS Routing info
-                headers["X-AnchorMailbox"] = "Oid:{}".format(  # case-insensitive value
-                    query["home_account_id"].replace(".", "@"))
+                _set_ccs_routing_hint(  # The value is case-insensitive
+                    headers, "Oid", query["home_account_id"].replace(".", "@"))
             response = client.obtain_token_by_refresh_token(
                 entry, rt_getter=lambda token_item: token_item["secret"],
                 on_removing_rt=lambda rt_item: None,  # Disable RT removal,
@@ -3016,10 +3037,10 @@ class ConfidentialClientApplication(ClientApplication):  # server-side web app
             self.ACQUIRE_TOKEN_BY_USER_FIC_ID)
         headers = telemetry_context.generate_headers()
         if username:
-            headers["X-AnchorMailbox"] = "upn:{}".format(username)
+            _set_ccs_routing_hint(headers, "upn", username)
         elif user_object_id:
-            headers["X-AnchorMailbox"] = "Oid:{}@{}".format(
-                user_object_id, self.authority.tenant)
+            _set_ccs_routing_hint(headers, "Oid", "{}@{}".format(
+                user_object_id, self.authority.tenant))
         _data = kwargs.pop("data", {})
         _stash_client_claims(forwarded_client_claims, _data)
         response = _clean_up(self.client.obtain_token_by_user_fic(
