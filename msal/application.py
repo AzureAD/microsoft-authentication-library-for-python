@@ -1915,6 +1915,9 @@ The reserved list: {}""".format(list(scope_set), list(reserved_scope)))
                     "environment": authority.instance,
                     "realm": authority.tenant,
                     "home_account_id": (account or {}).get("home_account_id"),
+                    # A key-bound token (SSH-cert, POP) and a bearer token are
+                    # not interchangeable, so name the type this request wants
+                    "token_type": kwargs.get("data", {}).get("token_type") or "Bearer",
                     }
             key_id = kwargs.get("data", {}).get("key_id")
             if key_id:  # Some token types (SSH-certs, POP) are bound to a key

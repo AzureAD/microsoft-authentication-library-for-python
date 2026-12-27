@@ -2368,3 +2368,81 @@ class TestAssertionCallbackContext(unittest.TestCase):
             captured_value, captured_data.get("client_assertion"),
             "Lambda with defaulted params should return its default value, "
             "not receive a context dict")
+
+class TestKeyBoundAccessTokenIsolation(unittest.TestCase):
+    """A key-bound access token (PoP, SSH-cert) and a bearer token for the same
+    account, client, tenant and scope land on the same access token cache key,
+    so neither may be served in place of the other."""
+    authority_url = "https://login.microsoftonline.com/common"
+    client_id = "my_app"
+    scopes = ["s1"]
+    uid = "my_uid"
+    utid = "my_utid"
+    account = {"home_account_id": "{}.{}".format(uid, utid)}
+    jwk = '{"kty":"RSA", "n":"n", "e":"AQAB"}'
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = ClientApplication(cls.client_id, authority=cls.authority_url)
+
+    def setUp(self):
+        self.app.token_cache = self.cache = msal.SerializableTokenCache()
+
+    def populate_cache(self, access_token, token_type, data=None):
+        self.cache.add({
+            "client_id": self.client_id,
+            "scope": self.scopes,
+            "token_endpoint": "{}/oauth2/v2.0/token".format(self.authority_url),
+            "data": data or {},
+            "response": build_response(
+                access_token=access_token, token_type=token_type,
+                uid=self.uid, utid=self.utid),
+            })
+
+    def no_io(self, url, *args, **kwargs):
+        self.fail("I/O shouldn't happen in cache hit scenario")
+
+    def test_pop_request_should_not_be_served_a_bearer_token(self):
+        self.populate_cache("a bearer token", "Bearer")
+        self.assertIsNone(self.app.acquire_token_silent(
+            self.scopes, self.account,
+            data={"token_type": "pop", "req_cnf": self.jwk}))
+
+    def test_bearer_request_should_not_be_served_an_ssh_cert(self):
+        data = {"token_type": "ssh-cert", "key_id": "key1", "req_cnf": self.jwk}
+        self.populate_cache("an ssh cert", "ssh-cert", data=data)
+        self.assertIsNone(self.app.acquire_token_silent(self.scopes, self.account))
+
+    def test_bearer_request_should_not_be_served_a_pop_token(self):
+        self.populate_cache("a signed http request", "pop")  # Broker emits no key_id
+        self.assertIsNone(self.app.acquire_token_silent(self.scopes, self.account))
+
+    def test_key_bound_request_should_still_hit_its_own_cached_token(self):
+        for token_type in ("ssh-cert", "pop"):
+            with self.subTest(token_type=token_type):
+                self.setUp()  # Start each round with an empty cache
+                data = {
+                    "token_type": token_type, "key_id": "key1",
+                    "req_cnf": self.jwk}
+                self.populate_cache("a key-bound token", token_type, data=data)
+                result = self.app.acquire_token_silent(
+                    self.scopes, self.account, data=data, post=self.no_io)
+                self.assertEqual("a key-bound token", result.get("access_token"))
+                self.assertEqual(token_type, result.get("token_type"))
+
+    def test_bearer_request_should_still_hit_its_own_cached_token(self):
+        for token_type in ("Bearer", "bearer", "some type"):
+            with self.subTest(token_type=token_type):
+                self.setUp()  # Start each round with an empty cache
+                self.populate_cache("a bearer token", token_type)
+                result = self.app.acquire_token_silent(
+                    self.scopes, self.account, post=self.no_io)
+                self.assertEqual("a bearer token", result.get("access_token"))
+
+    def test_sign_out_should_still_remove_a_key_bound_token(self):
+        self.populate_cache("an ssh cert", "ssh-cert", data={
+            "token_type": "ssh-cert", "key_id": "key1", "req_cnf": self.jwk})
+        self.app.remove_account(dict(
+            self.account, environment="login.microsoftonline.com"))
+        self.assertEqual([], list(self.cache.search(
+            msal.TokenCache.CredentialType.ACCESS_TOKEN)))

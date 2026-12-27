@@ -14,6 +14,11 @@ from .oauth2cli.oauth2 import Client
 logger = logging.getLogger(__name__)
 _GRANT_TYPE_BROKER = "broker"
 
+# Token types whose access token is cryptographically bound to a key, so it is
+# not interchangeable with a bearer token. Lower case, for case-insensitive
+# comparison: an IdP, the broker and this library all spell them differently.
+_KEY_BOUND_TOKEN_TYPES = frozenset({"pop", "ssh-cert"})
+
 # Fields in the request data dict that should NOT be included in the extended
 # cache key hash. Everything else in data IS included, because those are extra
 # body parameters going on the wire and must differentiate cached tokens.
@@ -301,12 +306,26 @@ class TokenCache(object):
 
     @staticmethod
     def _is_matching(entry: dict, query: dict, target_set: set = None) -> bool:
+        query = query or {}
+        if "token_type" in query:
+            # A key-bound access token (PoP, SSH-cert) is tied to a key, so it
+            # and a bearer token do not substitute for each other in either
+            # direction. Only a lookup names the token type it needs; an
+            # enumeration such as a removal sweep omits it and still sees
+            # every entry.
+            requested = str(query["token_type"] or "").lower()
+            stored = str(entry.get("token_type", "")).lower()
+            if (requested in _KEY_BOUND_TOKEN_TYPES
+                    or stored in _KEY_BOUND_TOKEN_TYPES
+                    or "key_id" in entry) and stored != requested:
+                return False
+            query = {k: v for k, v in query.items() if k != "token_type"}
         query_with_lowercase_environment = {
             # __add() canonicalized entry's environment value to lower case,
             # so we do the same here.
             k: v.lower() if k == "environment" and isinstance(v, str) else v
             for k, v in query.items()
-        } if query else {}
+        }
         return is_subdict_of(query_with_lowercase_environment, entry) and (
             target_set <= set(entry.get("target", "").split())
             if target_set else True)
