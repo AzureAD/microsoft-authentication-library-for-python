@@ -49,6 +49,23 @@ class TestAuthCodeReceiver(unittest.TestCase):
                 error_template="<html>$error</html>",
             )
 
+    def test_plain_text_template_should_not_be_typed_as_html(self):
+        """Test that an unescaped page is not served as html because of its input"""
+        with AuthCodeReceiver() as receiver:
+            def assert_plain_text():
+                resp = requests.post(
+                    "http://localhost:{}".format(receiver.get_port()),
+                    data={"error": "<script>alert('xss');</script>"},
+                )
+                self.assertEqual("text/plain", resp.headers["Content-type"])
+                self.assertEqual(
+                    "<script>alert('xss');</script> happened", resp.text)
+            receiver._scheduled_actions = [(1, assert_plain_text)]
+            receiver.get_auth_response(  # Starts server and hang until timeout
+                timeout=3,
+                error_template="$error happened",
+            )
+
     def test_get_request_with_auth_code_is_rejected(self):
         """Test that GET request with auth code is rejected for security"""
         with AuthCodeReceiver() as receiver:
