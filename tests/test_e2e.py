@@ -1018,6 +1018,8 @@ class WorldWideTestCase(LabBasedTestCase):
             scope=app.defaultscopes,
         )
 
+    @unittest.skip(
+        "Temporarily disabled pending migration away from the msidlabb2c test tenant.")
     def test_b2c_acquire_token_by_ropc(self):
         """Test ROPC flow for B2C with custom authority."""
         user = get_user_config(UserSecrets.B2C)
@@ -1033,6 +1035,8 @@ class WorldWideTestCase(LabBasedTestCase):
             scope=b2c_scope,
         )
 
+    @unittest.skip(
+        "Temporarily disabled pending migration away from the msidlabb2c test tenant.")
     def test_b2c_allows_using_client_id_as_scope(self):
         """Test that B2C allows using client_id as scope.
         
