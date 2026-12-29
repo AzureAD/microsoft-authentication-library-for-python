@@ -32,6 +32,18 @@ class TestAuthCodeReceiver(unittest.TestCase):
                 with AuthCodeReceiver(port=receiver.get_port()):
                     pass
 
+    def test_no_reusable_socket_can_bind_the_system_allocated_port(self):
+        """Another socket shall not be able to bind the port we are listening to"""
+        with AuthCodeReceiver() as receiver:  # Which uses a system-allocated port
+            address, port = receiver._server.server_address[:2]
+            squatter = socket.socket(
+                receiver._server.address_family, socket.SOCK_STREAM)
+            self.addCleanup(squatter.close)
+            squatter.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            expected_error = OSError if sys.version_info[0] > 2 else socket.error
+            with self.assertRaises(expected_error):
+                squatter.bind((address, port))
+
     def test_template_should_escape_input(self):
         """Test that HTML in error response is properly escaped"""
         with AuthCodeReceiver() as receiver:
