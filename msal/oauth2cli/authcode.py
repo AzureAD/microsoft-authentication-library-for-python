@@ -135,6 +135,21 @@ def _printify(text):
     # If an https request is sent to an http server, the text needs to be repr-ed
     return repr(text) if isinstance(text, str) and not text.isprintable() else text
 
+# An auth response carries these alongside the harmless state and error fields.
+# token_cache.add() already masks the same names before logging its own event.
+_SENSITIVE_RESPONSE_FIELDS = frozenset([
+    "code",  # An authorization code is a credential
+    "client_info",  # It decodes to the user's object id and tenant id
+    "access_token", "id_token", "refresh_token",  # A caller that assembles its
+        # own auth_uri can still ask for a response_type which returns these
+    ])
+
+def _redact(auth_response):
+    return {
+        k: "********" if k in _SENSITIVE_RESPONSE_FIELDS else v
+        for k, v in auth_response.items()
+    }
+
 class _AuthCodeHandler(BaseHTTPRequestHandler):
     timeout = 5  # Bound socket inactivity after accept, not the user's sign-in time.
 
@@ -176,7 +191,7 @@ class _AuthCodeHandler(BaseHTTPRequestHandler):
 
     def _process_auth_response(self, auth_response):
         """Process the auth response from either GET or POST request."""
-        logger.debug("Got auth response: %s", auth_response)
+        logger.debug("Got auth response: %s", _redact(auth_response))
         if self.server.auth_state and self.server.auth_state != auth_response.get("state"):
             # OAuth2 successful and error responses contain state when it was used
             # https://www.rfc-editor.org/rfc/rfc6749#section-4.2.2.1
@@ -199,6 +214,12 @@ class _AuthCodeHandler(BaseHTTPRequestHandler):
         self.send_header('Content-type', content_type)
         self.end_headers()
         self.wfile.write(body.encode("utf-8"))
+
+    def log_request(self, code='-', size='-'):
+        # The default implementation logs self.requestline as-is, and the query
+        # string of a response_mode=query redirect contains the auth code.
+        self.log_message('"%s %s" %s %s',
+            self.command, urlparse(self.path).path, str(code), str(size))
 
     def log_message(self, format, *args):
         # To override the default log-to-stderr behavior
