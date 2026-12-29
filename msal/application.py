@@ -1663,7 +1663,18 @@ The reserved list: {}""".format(list(scope_set), list(reserved_scope)))
             if error:
                 logger.debug("_signout_silently() returns error: %s", error)
         # Broker sign-out has been attempted, even if the _forget_me() below throws.
-        self._forget_me(account)
+        environment = account["environment"]
+        try:
+            aliases = self._get_authority_aliases(environment)
+        except Exception:
+            # Instance discovery is best effort here. A sign-out shall not fail
+            # just because the alias list was unavailable.
+            logger.exception("Unable to find the aliases of %s", environment)
+            aliases = []
+        for alias in [environment] + aliases:
+            # get_accounts() surfaces one environment at a time, so the caller
+            # has no way to reach the copies kept under the other aliases.
+            self._forget_me(dict(account, environment=alias))
 
     def _sign_out(self, home_account):
         # Remove all relevant RTs and ATs from token cache
