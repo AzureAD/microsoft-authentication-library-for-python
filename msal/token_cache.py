@@ -356,8 +356,12 @@ class TokenCache(object):
                     and self._is_matching(entry, query, target_set=target_set)
                 ):
                     # Cache isolation for extended cache keys (e.g., FMI path).
-                    # Entries with ext_cache_key must not match queries without one.
+                    # An AT lookup always names the scopes it needs, so a
+                    # target-less search is an enumeration (sign-out,
+                    # remove_tokens_for_client) which must see every entry it
+                    # owns, or those tokens would survive their own removal.
                     if (credential_type == self.CredentialType.ACCESS_TOKEN
+                        and target_set
                         and "ext_cache_key" in entry
                         and "ext_cache_key" not in (query or {})
                     ):
