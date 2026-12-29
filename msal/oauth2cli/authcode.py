@@ -185,18 +185,24 @@ class _AuthCodeHandler(BaseHTTPRequestHandler):
         else:
             template = (self.server.success_template
                 if "code" in auth_response else self.server.error_template)
-            if _is_html(template.template):
+            is_html = _is_html(template.template)
+            if is_html:
                 safe_data = _escape(auth_response)  # Foiling an XSS attack
             else:
                 safe_data = auth_response
             filled_data = defaultdict(str, safe_data)  # So that missing keys will be empty string
-            self._send_full_response(template.safe_substitute(**filled_data))
+            self._send_full_response(
+                template.safe_substitute(**filled_data), is_html=is_html)
             self.server.auth_response = auth_response  # Set it now, after the response is likely sent
 
-    def _send_full_response(self, body, is_ok=True):
+    def _send_full_response(self, body, is_ok=True, is_html=None):
         self.send_response(200 if is_ok else 400)
-        content_type = 'text/html' if _is_html(body) else 'text/plain'
+        # The caller decides when the body is html, because a body built from a
+        # plain text template is not escaped and must not be typed by its input.
+        content_type = 'text/html' if (
+            _is_html(body) if is_html is None else is_html) else 'text/plain'
         self.send_header('Content-type', content_type)
+        self.send_header('X-Content-Type-Options', 'nosniff')
         self.end_headers()
         self.wfile.write(body.encode("utf-8"))
 
