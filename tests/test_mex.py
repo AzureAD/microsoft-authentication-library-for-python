@@ -1,6 +1,7 @@
 import os
 
 from tests import unittest
+from tests.http_client import RecordingHttpClient
 from msal.mex import *
 
 
@@ -25,3 +26,13 @@ class TestMex(unittest.TestCase):
     def test_happy_path_3(self):
         self._test_parser('archan.us.mex.xml',
             'https://arvmserver2012.archan.us/adfs/services/trust/13/usernamemixed')
+
+    def test_non_https_mex_endpoint_is_not_fetched(self):
+        http_client = RecordingHttpClient()
+        for endpoint in (
+                "http://fs.contoso.com/adfs/services/trust/mex",
+                "HTTP://fs.contoso.com/adfs/services/trust/mex",
+                ):
+            with self.assertRaises(ValueError):
+                send_request(endpoint, http_client)
+        self.assertEqual([], http_client.get_calls)
