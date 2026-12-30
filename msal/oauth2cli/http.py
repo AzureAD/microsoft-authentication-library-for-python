@@ -19,6 +19,10 @@ class HttpClient(object):
             * A dict, which will need to be urlencode() before being sent.
             * (Recommended) A string, which will be sent in request as-is.
 
+        :param bool allow_redirects: If False, return a redirect response
+            without following it. WS-Trust uses this keyword unless the POST
+            signature explicitly accepts the equivalent ``follow_redirects``.
+
         It returns an :class:`~Response`-like object.
 
         Note: In its async counterpart, this method would be defined as async.
