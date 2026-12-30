@@ -521,6 +521,24 @@ class ManagedIdentityClient(object):
                 raise  # We choose to bubble up the exception
         return access_token_from_cache
 
+    def remove_tokens_for_client(self):
+        """Remove cached access tokens for the configured managed identity.
+
+        Tokens acquired by :func:`~acquire_token_for_client()` for all resources
+        are removed from this client's token cache. This only affects the local
+        cache; it does not revoke tokens that have already been issued.
+        """
+        for at in list(self._token_cache.search(  # Remove ATs from a snapshot
+                self._token_cache.CredentialType.ACCESS_TOKEN,
+                query=dict(
+                    client_id=self._managed_identity.get(
+                        ManagedIdentity.ID, "SYSTEM_ASSIGNED_MANAGED_IDENTITY"),
+                    environment=self.__instance,
+                    realm=self._tenant,
+                    home_account_id=None,
+                ))):
+            self._token_cache.remove_at(at)
+
 
 def _scope_to_resource(scope):  # This is an experimental reasonable-effort approach
     u = urlparse(scope)
