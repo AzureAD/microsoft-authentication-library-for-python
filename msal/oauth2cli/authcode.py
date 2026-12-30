@@ -209,12 +209,14 @@ class _AuthCodeHttpServer(HTTPServer, object):
     timeout = 1  # Poll for cancellation even when no connections arrive.
 
     def __init__(self, server_address, *args, **kwargs):
-        _, port = server_address
-        if port and (sys.platform == "win32" or is_wsl()):
+        if sys.platform == "win32" or is_wsl():
             # The default allow_reuse_address is True. It works fine on non-Windows.
             # On Windows, it undesirably allows multiple servers listening on same port,
             # yet the second server would not receive any incoming request.
             # So, we need to turn it off.
+            # That also applies to a system-allocated port (i.e. port 0), which is
+            # what acquire_token_interactive() and obtain_token_by_browser() use by
+            # default, so we turn it off regardless of the port being requested.
             self.allow_reuse_address = False
         super(_AuthCodeHttpServer, self).__init__(server_address, *args, **kwargs)
 
