@@ -1,3 +1,4 @@
+import re
 import uuid
 import logging
 
@@ -15,8 +16,27 @@ AT_AGING = 4
 RESERVED = 5
 
 
+# An OAuth2 error code is ASCII text without quote or backslash
+# (https://www.rfc-editor.org/rfc/rfc6749#section-5.2), which is wider than
+# what the telemetry header below can carry.
+_UNSAFE_IN_ERROR_CODE = re.compile(r"[^0-9A-Za-z._-]")
+
+
 def _get_new_correlation_id():
     return str(uuid.uuid4())
+
+
+def _sanitize_error_code(error):
+    """Reduce an error code to the characters the telemetry header can carry.
+
+    The code is whatever the identity provider returned in the token response,
+    and :func:`_TelemetryContext.generate_headers` sends it back out inside the
+    "|"- and ","-delimited x-client-last-telemetry request header. A CR or LF
+    there would forge further request headers, and a delimiter would rewrite the
+    telemetry payload, so both are replaced. Real error codes such as
+    "invalid_grant" pass through unchanged.
+    """
+    return _UNSAFE_IN_ERROR_CODE.sub("_", str(error))
 
 
 class _TelemetryContext(object):
@@ -68,6 +88,7 @@ class _TelemetryContext(object):
                     self._buffer.clear()  # This won't work: self._buffer = {}
 
     def _record_failure(self, error):
+        error = _sanitize_error_code(error)
         simulation = len(",{api_id},{correlation_id},{error}".format(
             api_id=self._api_id, correlation_id=self._correlation_id, error=error))
         if self._buffer.get(self._FAILURE_SIZE, 0) + simulation < self._LAST_HEADER_SIZE_LIMIT:

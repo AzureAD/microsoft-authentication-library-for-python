@@ -734,6 +734,35 @@ class TestApplicationForRefreshInBehaviors(unittest.TestCase):
         self.assertRefreshOn(result, new_refresh_in)
 
 
+class TestTelemetryErrorCodeComingBackFromTheWire(unittest.TestCase):
+    client_id = "my_app"
+    authority_url = "https://login.microsoftonline.com/common"
+
+    def test_error_code_should_not_forge_a_request_header(self):
+        app = PublicClientApplication(
+            self.client_id, authority=self.authority_url)
+        error = "invalid_grant\r\nX-Injected: 1"
+        result = app.acquire_token_by_device_flow(
+            {"device_code": "123",
+             PublicClientApplication.DEVICE_FLOW_CORRELATION_ID: "id_1"},
+            post=lambda url, headers=None, *args, **kwargs: MinimalResponse(
+                status_code=400, text=json.dumps({"error": error})))
+        self.assertEqual(error, result.get("error"), "Caller still sees it as-is")
+
+        captured = {}
+        def mock_post(url, headers=None, *args, **kwargs):
+            captured.update(headers or {})
+            return MinimalResponse(status_code=400, text=json.dumps({"error": "mock"}))
+        app.acquire_token_by_device_flow(
+            {"device_code": "123",
+             PublicClientApplication.DEVICE_FLOW_CORRELATION_ID: "id_2"},
+            post=mock_post)
+        self.assertEqual(
+            "4|0|622,id_1|invalid_grant__X-Injected__1|",
+            captured.get(CLIENT_LAST_TELEMETRY),
+            "The previous error code should reach the header as a single token")
+
+
 # TODO Patching oidc discovery ends up failing. But we plan to remove offline telemetry anyway.
 class TestTelemetryMaintainingOfflineState(unittest.TestCase):
     authority_url = "https://login.microsoftonline.com/common"
