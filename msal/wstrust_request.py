@@ -96,6 +96,7 @@ def _validate_endpoint_address(endpoint_address):
     # Check the raw address before urlsplit() can strip whitespace and controls.
     if (not isinstance(endpoint_address, str)
             or "\\" in endpoint_address or "#" in endpoint_address
+            or re.search(r"%(?![0-9A-Fa-f]{2})", endpoint_address)
             or any(c.isspace() or category(c) in ("Cc", "Cs") or c in "\ufffe\uffff"
                    for c in endpoint_address)):
         raise ValueError(error)

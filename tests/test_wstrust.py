@@ -138,7 +138,6 @@ class Test_WsTrustRequest(unittest.TestCase):
             audience)
 
     def test_invalid_endpoints_are_rejected_before_post(self):
-        http_client = Mock(spec=HttpClient)
         for endpoint in (
                 None, 42, b"https://adfs.example.test",
                 "/adfs", "//adfs.example.test/adfs", "https:///adfs",
@@ -148,6 +147,8 @@ class Test_WsTrustRequest(unittest.TestCase):
                 "https://adfs..example.test/adfs", "https://[::1]invalid/adfs",
                 "https://adfs.example.test/\ufffe", "https://adfs.example.test/\uffff",
                 "https://adfs.example.test/\ud800", "https://adfs.example.test/\udfff",
+                "https://adfs.example.test/adfs/%ZZ", "https://adfs.example.test/adfs/%2",
+                "https://adfs.example.test/adfs?key=%", "https://adfs.example.test/adfs?key=%20%2G",
                 "https://user:password@adfs.example.test/adfs",
                 "https://@adfs.example.test/adfs",
                 "https://adfs.example.test/adfs#", "https://adfs.example.test/adfs#fragment",
@@ -157,6 +158,7 @@ class Test_WsTrustRequest(unittest.TestCase):
                 "https://adfs.example.test/ad\x00fs", "https://adfs.example.test/ad\x7ffs",
                 "https://adfs.example.test/ad\x9ffs"):
             with self.subTest(endpoint=endpoint):
+                http_client = Mock(spec=HttpClient)
                 with self.assertRaisesRegex(ValueError, "WsTrust endpoint address"):
                     send_request("user", "password", "urn:audience", endpoint, Mex.ACTION_13, http_client)
                 http_client.post.assert_not_called()
@@ -178,7 +180,7 @@ class Test_WsTrustRequest(unittest.TestCase):
         for path, action, expected_action in (
                 ("adfs/services/trust/13/usernamemixed", None, Mex.ACTION_13),
                 ("adfs/services/trust/2005/usernamemixed", None, Mex.ACTION_2005),
-                ("adfs/endpoint", Mex.ACTION_13, Mex.ACTION_13)):
+                ("adfs/endpoint%2f%3A%25", Mex.ACTION_13, Mex.ACTION_13)):
             with self.subTest(path=path, action=action):
                 endpoint = "https://[2001:db8::1]:8443/" + path + "?first=one%20two&second=2"
                 http_client = Mock(spec=HttpClient)
