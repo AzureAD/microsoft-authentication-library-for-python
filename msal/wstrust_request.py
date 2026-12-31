@@ -28,7 +28,9 @@
 import uuid
 from datetime import datetime, timedelta, timezone
 from inspect import Parameter, signature
+from ipaddress import IPv6Address
 import logging
+import re
 from unicodedata import category
 from urllib.parse import urlsplit
 
@@ -74,6 +76,11 @@ def _redirect_option(http_client):
     # Inspect the underlying client, but send through MSAL's throttling wrapper.
     client = (http_client.http_client
         if isinstance(http_client, ThrottledHttpClientBase) else http_client)
+    option = getattr(client, "msal_redirect_option", None)
+    if option is not None:
+        if option not in ("allow_redirects", "follow_redirects"):
+            raise ValueError("Unsupported msal_redirect_option")
+        return option
     try:
         follow = signature(client.post).parameters.get("follow_redirects")
     except (TypeError, ValueError):
@@ -89,16 +96,27 @@ def _validate_endpoint_address(endpoint_address):
     # Check the raw address before urlsplit() can strip whitespace and controls.
     if (not isinstance(endpoint_address, str)
             or "\\" in endpoint_address or "#" in endpoint_address
-            or any(c.isspace() or category(c) == "Cc" for c in endpoint_address)):
+            or any(c.isspace() or category(c) in ("Cc", "Cs") or c in "\ufffe\uffff"
+                   for c in endpoint_address)):
         raise ValueError(error)
     try:
         endpoint = urlsplit(endpoint_address)
         _ = endpoint.port  # Accessing port validates its syntax and range.
+        host = endpoint.hostname
+        if (endpoint.scheme not in ("http", "https") or not host
+                or endpoint.username is not None):
+            raise ValueError(error)
+        if endpoint.netloc.startswith("["):
+            IPv6Address(host)
+            if not re.fullmatch(r"\[[^\]]+\](?::[0-9]+)?", endpoint.netloc):
+                raise ValueError(error)
+        else:
+            labels = host.encode("idna").decode("ascii").removesuffix(".").split(".")
+            if not all(re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
+                       for label in labels):
+                raise ValueError(error)
     except ValueError:
         raise ValueError(error) from None
-    if (endpoint.scheme not in ("http", "https") or not endpoint.hostname
-            or endpoint.username is not None):
-        raise ValueError(error)
 
 
 def escape_xml(s):

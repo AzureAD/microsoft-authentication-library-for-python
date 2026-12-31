@@ -144,6 +144,10 @@ class Test_WsTrustRequest(unittest.TestCase):
                 "/adfs", "//adfs.example.test/adfs", "https:///adfs",
                 "ftp://adfs.example.test/adfs", "https://adfs.example.test:bad/adfs",
                 "https://[not-an-ip]/adfs",
+                "https://adfs|invalid.example.test/adfs", "https://-adfs.example.test/adfs",
+                "https://adfs..example.test/adfs", "https://[::1]invalid/adfs",
+                "https://adfs.example.test/\ufffe", "https://adfs.example.test/\uffff",
+                "https://adfs.example.test/\ud800", "https://adfs.example.test/\udfff",
                 "https://user:password@adfs.example.test/adfs",
                 "https://@adfs.example.test/adfs",
                 "https://adfs.example.test/adfs#", "https://adfs.example.test/adfs#fragment",
@@ -154,8 +158,19 @@ class Test_WsTrustRequest(unittest.TestCase):
                 "https://adfs.example.test/ad\x9ffs"):
             with self.subTest(endpoint=endpoint):
                 with self.assertRaisesRegex(ValueError, "WsTrust endpoint address"):
-                    send_request("user", "password", "urn:audience", endpoint, None, http_client)
+                    send_request("user", "password", "urn:audience", endpoint, Mex.ACTION_13, http_client)
                 http_client.post.assert_not_called()
+
+    def test_valid_endpoint_hosts(self):
+        for host in ("adfs", "adfs-1.example.test.", "m\u00fcnchen.example.test",
+                     "192.0.2.1:8443", "[2001:db8::1]"):
+            with self.subTest(host=host):
+                client = Mock(spec=HttpClient)
+                client.post.return_value = SimpleNamespace(status_code=302)
+                with self.assertRaisesRegex(RuntimeError, "redirect"):
+                    send_request("user", "password", "urn:audience",
+                        "https://%s/adfs" % host, Mex.ACTION_13, client)
+                client.post.assert_called_once()
 
     def test_post_preserves_endpoint_and_action_and_disables_redirects(self):
         with open(os.path.join(os.path.dirname(__file__), "rst_response.xml")) as f:
@@ -225,6 +240,7 @@ class Test_WsTrustRequest(unittest.TestCase):
             response.headers.update(headers)
             response._content = body.encode()
             response.url = request.url
+            response.request = request
             return response
 
         with requests.Session() as client:
@@ -246,6 +262,31 @@ class Test_WsTrustRequest(unittest.TestCase):
 
         with httpx.Client(follow_redirects=True, transport=httpx.MockTransport(send)) as client:
             self._assert_redirect_and_soap_fault(client, calls)
+
+    def test_forwarding_adapter_declares_redirect_option(self):
+        calls = []
+
+        class Adapter:
+            msal_redirect_option = "follow_redirects"
+
+            def post(self, url, **kwargs):
+                calls.append(kwargs)
+                return SimpleNamespace(status_code=307, text="", headers={})
+
+        with self.assertRaisesRegex(RuntimeError, "redirect"):
+            send_request("user", "password", "urn:audience", self._REDIRECT_ENDPOINT,
+                Mex.ACTION_13, ThrottledHttpClient(Adapter()), follow_redirects=True)
+        self.assertEqual(len(calls), 1)
+        self.assertIs(calls[0]["follow_redirects"], False)
+        self.assertNotIn("allow_redirects", calls[0])
+
+    def test_invalid_redirect_option_is_rejected_before_post(self):
+        client = Mock(spec=HttpClient)
+        client.msal_redirect_option = "unknown"
+        with self.assertRaisesRegex(ValueError, "msal_redirect_option"):
+            send_request("user", "password", "urn:audience", self._REDIRECT_ENDPOINT,
+                Mex.ACTION_13, ThrottledHttpClient(client))
+        client.post.assert_not_called()
 
     def test_httpx_style_post_error_is_not_retried_through_wrapper(self):
         attempts = []

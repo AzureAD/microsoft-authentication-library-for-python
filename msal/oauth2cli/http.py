@@ -20,8 +20,11 @@ class HttpClient(object):
             * (Recommended) A string, which will be sent in request as-is.
 
         :param bool allow_redirects: If False, return a redirect response
-            without following it. WS-Trust uses this keyword unless the POST
-            signature explicitly accepts the equivalent ``follow_redirects``.
+            without following it. WS-Trust uses ``follow_redirects`` instead
+            if the POST signature explicitly accepts it. Adapters that forward
+            ``**kwargs`` can set ``msal_redirect_option`` on the client to
+            ``"follow_redirects"`` (HTTPX) or ``"allow_redirects"`` (Requests)
+            to override signature detection.
 
         It returns an :class:`~Response`-like object.
 
