@@ -27,9 +27,15 @@
 
 import uuid
 from datetime import datetime, timedelta, timezone
+from inspect import Parameter, signature
+from ipaddress import IPv6Address
 import logging
+import re
+from unicodedata import category
+from urllib.parse import urlsplit
 
 from .mex import Mex
+from .throttled_http_client import ThrottledHttpClientBase
 from .wstrust_response import parse_response
 
 logger = logging.getLogger(__name__)
@@ -39,6 +45,7 @@ def send_request(
         **kwargs):
     if not endpoint_address:
         raise ValueError("WsTrust endpoint address can not be empty")
+    _validate_endpoint_address(endpoint_address)
     if soap_action is None:
         if '/trust/2005/usernamemixed' in endpoint_address:
             soap_action = Mex.ACTION_2005
@@ -49,15 +56,68 @@ def send_request(
             "Contact your administrator to check your ADFS's MEX settings." % soap_action)
     data = _build_rst(
         username, password, cloud_audience_urn, endpoint_address, soap_action)
+    kwargs.pop("allow_redirects", None)
+    kwargs.pop("follow_redirects", None)
+    kwargs[_redirect_option(http_client)] = False
     resp = http_client.post(endpoint_address, data=data, headers={
             'Content-type':'application/soap+xml; charset=utf-8',
             'SOAPAction': soap_action,
             }, **kwargs)
+    if 300 <= resp.status_code < 400:
+        raise RuntimeError("WsTrust server returned a redirect (HTTP %s)" % resp.status_code)
     if resp.status_code >= 400:
         logger.debug("Unsuccessful WsTrust request receives: %s", resp.text)
     # It turns out ADFS uses 5xx status code even with client-side incorrect password error
     # resp.raise_for_status()
     return parse_response(resp.text)
+
+
+def _redirect_option(http_client):
+    # Inspect the underlying client, but send through MSAL's throttling wrapper.
+    client = (http_client.http_client
+        if isinstance(http_client, ThrottledHttpClientBase) else http_client)
+    option = getattr(client, "msal_redirect_option", None)
+    if option is not None:
+        if option not in ("allow_redirects", "follow_redirects"):
+            raise ValueError("Unsupported msal_redirect_option")
+        return option
+    try:
+        follow = signature(client.post).parameters.get("follow_redirects")
+    except (TypeError, ValueError):
+        follow = None
+    if follow is not None and follow.kind in (
+            Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY):
+        return "follow_redirects"
+    return "allow_redirects"
+
+
+def _validate_endpoint_address(endpoint_address):
+    error = "Invalid WsTrust endpoint address"
+    # Check the raw address before urlsplit() can strip whitespace and controls.
+    if (not isinstance(endpoint_address, str)
+            or "\\" in endpoint_address or "#" in endpoint_address
+            or re.search(r"%(?![0-9A-Fa-f]{2})", endpoint_address)
+            or any(c.isspace() or category(c) in ("Cc", "Cs") or c in "\ufffe\uffff"
+                   for c in endpoint_address)):
+        raise ValueError(error)
+    try:
+        endpoint = urlsplit(endpoint_address)
+        _ = endpoint.port  # Accessing port validates its syntax and range.
+        host = endpoint.hostname
+        if (endpoint.scheme not in ("http", "https") or not host
+                or endpoint.username is not None):
+            raise ValueError(error)
+        if endpoint.netloc.startswith("["):
+            IPv6Address(host)
+            if not re.fullmatch(r"\[[^\]]+\](?::[0-9]+)?", endpoint.netloc):
+                raise ValueError(error)
+        else:
+            labels = host.encode("idna").decode("ascii").removesuffix(".").split(".")
+            if not all(re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
+                       for label in labels):
+                raise ValueError(error)
+    except ValueError:
+        raise ValueError(error) from None
 
 
 def escape_xml(s):
@@ -112,13 +172,13 @@ def _build_rst(username, password, cloud_audience_urn, endpoint_address, soap_ac
         </s:Body>
         </s:Envelope>""".format(
             s=Mex.NS["s"], wsu=Mex.NS["wsu"], wsa=Mex.NS["wsa10"],
-            soap_action=soap_action, message_id=str(uuid.uuid4()),
-            endpoint_address=endpoint_address,
+            soap_action=escape_xml(soap_action), message_id=str(uuid.uuid4()),
+            endpoint_address=escape_xml(endpoint_address),
             time_now=wsu_time_format(now),
             time_expire=wsu_time_format(now + timedelta(minutes=10)),
             username=escape_xml(username), password=escape_xml(password),
             wst=Mex.NS["wst"] if soap_action == Mex.ACTION_13 else Mex.NS["wst2005"],
-            applies_to=cloud_audience_urn,
+            applies_to=escape_xml(cloud_audience_urn),
             key_type='http://docs.oasis-open.org/ws-sx/ws-trust/200512/Bearer'
                 if soap_action == Mex.ACTION_13 else
                 'http://schemas.xmlsoap.org/ws/2005/05/identity/NoProofKey',
